@@ -3,12 +3,23 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Validated lowercase identifier for a tray application across restarts.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct AppKey(String);
+
+impl<'de> Deserialize<'de> for AppKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(&raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid app key: {raw:?}")))
+    }
+}
 
 impl AppKey {
     /// Normalize an arbitrary app identifier (`WM_CLASS`, SNI `Id`, or binary name).
