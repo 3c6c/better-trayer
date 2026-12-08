@@ -116,9 +116,8 @@ impl TrayState {
         self.default_visibility = default_visibility;
     }
 
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn apply_saved_rule(&mut self, key: AppKey, visibility: Visibility) {
-        self.set_visibility(&key, visibility);
+    pub fn apply_saved_rule(&mut self, key: &AppKey, visibility: Visibility) {
+        self.set_visibility(key, visibility);
     }
 
     /// Insert or refresh a live `XEmbed`/SNI client; preserves existing visibility, pinned state,
