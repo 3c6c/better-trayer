@@ -116,14 +116,14 @@ impl TrayState {
         self.default_visibility = default_visibility;
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub fn apply_saved_rule(&mut self, key: AppKey, visibility: Visibility) {
-        if let Some(item) = self.items.get_mut(&key) {
-            item.visibility = visibility;
-        }
-        self.saved_rules.insert(key, visibility);
+        self.set_visibility(&key, visibility);
     }
 
-    /// Insert or refresh a live `XEmbed`/SNI client. Returns an existing `XEmbed` key shadowed by PID dedup.
+    /// Insert or refresh a live `XEmbed`/SNI client; preserves existing visibility, pinned state,
+    /// icon, and command (when the input command is empty). Returns an existing `XEmbed` key
+    /// shadowed by PID dedup.
     pub fn upsert_live(&mut self, input: LiveItemInput) -> Option<AppKey> {
         let mut shadowed_xembed = None;
         if input.protocol == ItemProtocol::Sni
@@ -147,18 +147,18 @@ impl TrayState {
                 })
             });
 
-        let visibility = self
-            .items
-            .get(&input.key)
+        let existing = self.items.get(&input.key);
+        let visibility = existing
             .map(|it| it.visibility)
             .or_else(|| self.saved_rules.get(&input.key).copied())
             .unwrap_or(self.default_visibility);
-
-        let pinned = self.items.get(&input.key).is_some_and(|it| it.pinned);
-        let icon_name = self
-            .items
-            .get(&input.key)
-            .and_then(|it| it.icon_name.clone());
+        let pinned = existing.is_some_and(|it| it.pinned);
+        let icon_name = existing.and_then(|it| it.icon_name.clone());
+        let command = if input.command.is_empty() {
+            existing.map(|it| it.command.clone()).unwrap_or_default()
+        } else {
+            input.command
+        };
         let run_state = if input.attention {
             RunState::NeedsAttention
         } else {
@@ -175,7 +175,7 @@ impl TrayState {
                 run_state,
                 protocol: input.protocol,
                 pid: input.pid,
-                command: input.command,
+                command,
                 icon_name,
                 pinned,
                 shadowed_by_sni: is_shadowed,
@@ -228,6 +228,8 @@ impl TrayState {
         let Some(item) = self.items.get_mut(key) else {
             return;
         };
+        let pid = item.pid;
+        let was_sni = item.protocol == ItemProtocol::Sni;
         if item.pinned {
             item.run_state = RunState::Stopped;
             item.protocol = ItemProtocol::LauncherOnly;
@@ -235,6 +237,14 @@ impl TrayState {
             item.shadowed_by_sni = false;
         } else {
             self.items.remove(key);
+        }
+        // SNI disconnect lifts the shadow on its XEmbed fallback for the same process.
+        if was_sni && let Some(pid) = pid {
+            for it in self.items.values_mut() {
+                if it.protocol == ItemProtocol::XEmbed && it.pid == Some(pid) {
+                    it.shadowed_by_sni = false;
+                }
+            }
         }
     }
 
@@ -385,5 +395,88 @@ mod tests {
         assert!(state.is_shadowed_xembed(&xembed_key));
         assert_eq!(state.visible_items().len(), 1);
         assert_eq!(state.visible_items()[0].key, sni_key);
+    }
+
+    #[test]
+    fn mark_disconnected_on_sni_unshadows_xembed_same_pid() {
+        let mut state = TrayState::new(Visibility::Visible);
+        let xembed_key = AppKey::try_new("blueman-applet").unwrap();
+        let sni_key = AppKey::try_new("blueman").unwrap();
+
+        state.upsert_live(LiveItemInput {
+            key: xembed_key.clone(),
+            name: "Blueman".into(),
+            protocol: ItemProtocol::XEmbed,
+            pid: Some(794),
+            tooltip: None,
+            command: vec!["blueman-applet".into()],
+            attention: false,
+        });
+        state.upsert_live(LiveItemInput {
+            key: sni_key.clone(),
+            name: "Blueman".into(),
+            protocol: ItemProtocol::Sni,
+            pid: Some(794),
+            tooltip: None,
+            command: vec!["blueman-applet".into()],
+            attention: false,
+        });
+
+        assert!(state.is_shadowed_xembed(&xembed_key));
+        state.mark_disconnected(&sni_key);
+
+        assert!(!state.is_shadowed_xembed(&xembed_key));
+        assert_eq!(state.visible_items().len(), 1);
+        assert_eq!(state.visible_items()[0].key, xembed_key);
+    }
+
+    #[test]
+    fn upsert_live_reconnect_preserves_pinned_command() {
+        let mut state = TrayState::new(Visibility::Visible);
+        let ktts = AppKey::try_new("ktts").unwrap();
+
+        state.pin_stopped(
+            ktts.clone(),
+            "Kokoro TTS".into(),
+            vec!["ktts".into(), "--tray".into()],
+            None,
+        );
+        state.upsert_live(LiveItemInput {
+            key: ktts.clone(),
+            name: "Kokoro TTS".into(),
+            protocol: ItemProtocol::Sni,
+            pid: Some(4242),
+            tooltip: None,
+            command: vec![],
+            attention: false,
+        });
+
+        let item = state.get(&ktts).unwrap();
+        assert_eq!(item.command, vec!["ktts", "--tray"]);
+        assert!(item.pinned);
+    }
+
+    #[test]
+    fn mark_disconnected_transitions_pinned_to_stopped() {
+        let mut state = TrayState::new(Visibility::Visible);
+        let ktts = AppKey::try_new("ktts").unwrap();
+
+        state.pin_stopped(ktts.clone(), "Kokoro TTS".into(), vec!["ktts".into()], None);
+        state.upsert_live(LiveItemInput {
+            key: ktts.clone(),
+            name: "Kokoro TTS".into(),
+            protocol: ItemProtocol::Sni,
+            pid: Some(4242),
+            tooltip: None,
+            command: vec!["ktts".into()],
+            attention: false,
+        });
+
+        state.mark_disconnected(&ktts);
+
+        let item = state.get(&ktts).unwrap();
+        assert_eq!(item.run_state, RunState::Stopped);
+        assert_eq!(item.protocol, ItemProtocol::LauncherOnly);
+        assert_eq!(item.pid, None);
     }
 }
