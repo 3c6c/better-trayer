@@ -76,8 +76,10 @@ enum VisibilityArg {
     Hidden,
 }
 
-// stub: never returns Err yet, stays fallible for the daemon wiring in later tasks
-#[allow(clippy::unnecessary_wraps)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "stub: main stays fallible for daemon wiring"
+)]
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let _ = cli;

@@ -2,7 +2,7 @@
 name = "better-trayer"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Universal Linux system tray manager with normal bar strip and collapsible overflow drawer"
 
 [dependencies]
@@ -23,7 +23,7 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 x11rb = { version = "0.14", features = ["randr", "res", "render", "shape"] }
-zbus = { version = "6", default-features = false, features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
 
 [dev-dependencies]
 tempfile = "3"
