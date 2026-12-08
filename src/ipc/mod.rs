@@ -1,22 +1,36 @@
 //! Unix domain socket IPC, single-instance `flock` lock, and bar spacer formatting.
 
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
+use tokio::time;
 
 use crate::model::{AppKey, Visibility};
 
 /// Maximum accepted bytes for a single newline-delimited JSON IPC message.
 pub const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum time the server waits for a connected client to send a request line.
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn current_uid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn fallback_runtime_dir() -> PathBuf {
+    PathBuf::from(format!("/tmp/better-trayer-{}", current_uid()))
+}
 
 /// Default runtime directory: `$XDG_RUNTIME_DIR` if absolute, otherwise `/tmp/better-trayer-<uid>`.
 #[must_use]
@@ -27,9 +41,7 @@ pub fn default_runtime_dir() -> PathBuf {
             return path;
         }
     }
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/better-trayer-{uid}"))
+    fallback_runtime_dir()
 }
 
 /// Default Unix domain socket path for daemon IPC.
@@ -44,8 +56,66 @@ pub fn default_lock_path() -> PathBuf {
     default_runtime_dir().join("better-trayer.lock")
 }
 
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create directory {}", parent.display()))?;
+            }
+            match DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to create private directory {}", dir.display())
+                    });
+                }
+            }
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to create private directory {}", dir.display()));
+        }
+    }
+
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("failed to inspect runtime directory {}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!(
+            "refusing to use non-directory runtime path {}",
+            dir.display()
+        );
+    }
+    let uid = current_uid();
+    if meta.uid() != uid {
+        bail!(
+            "refusing to use runtime directory {} not owned by uid {uid}",
+            dir.display()
+        );
+    }
+    if (meta.mode() & 0o777) != 0o700 {
+        fs::set_permissions(dir, Permissions::from_mode(0o700)).with_context(|| {
+            format!(
+                "failed to restrict permissions on runtime directory {}",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 fn ensure_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let fallback = fallback_runtime_dir();
+        if parent == fallback {
+            return ensure_private_dir(parent);
+        }
+        if parent.starts_with(&fallback) {
+            ensure_private_dir(&fallback)?;
+        }
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
@@ -228,6 +298,40 @@ async fn try_write_json_line<T: Serialize>(stream: &mut UnixStream, value: &T) -
     Ok(true)
 }
 
+/// Accepted raw Unix socket connection awaiting an [`IpcRequest`].
+#[derive(Debug)]
+pub struct IpcConnection {
+    stream: UnixStream,
+}
+
+impl IpcConnection {
+    /// Decode a single bounded JSON-line [`IpcRequest`] with a 5-second read timeout.
+    ///
+    /// # Errors
+    /// Returns an error if reading times out, if the client disconnects before sending a line,
+    /// if the line exceeds [`MAX_IPC_LINE_BYTES`], or if UTF-8 / JSON decoding fails.
+    pub async fn read_request(self) -> Result<(IpcRequest, IpcResponder)> {
+        self.read_request_with_timeout(IPC_READ_TIMEOUT).await
+    }
+
+    async fn read_request_with_timeout(
+        self,
+        timeout: Duration,
+    ) -> Result<(IpcRequest, IpcResponder)> {
+        let mut reader = BufReader::new(self.stream);
+        let line = time::timeout(timeout, read_bounded_line(&mut reader))
+            .await
+            .context("timed out waiting for IPC request")??;
+        let req: IpcRequest = serde_json::from_str(&line).context("failed to parse IPC request")?;
+        Ok((
+            req,
+            IpcResponder {
+                stream: reader.into_inner(),
+            },
+        ))
+    }
+}
+
 /// Async Unix domain socket IPC server that cleans up its socket file on drop.
 #[derive(Debug)]
 pub struct IpcServer {
@@ -236,11 +340,11 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Bind a Unix domain socket at `path`, unlinking a stale socket only if `path` is a socket.
+    /// Bind a `0600` Unix domain socket at `path`, unlinking a stale socket only if `path` is a socket.
     ///
     /// # Errors
     /// Returns an error if parent directories cannot be created, if `path` exists and is not a
-    /// Unix socket, if a stale socket cannot be unlinked, or if binding fails.
+    /// Unix socket, if a stale socket cannot be unlinked, or if binding or restricting permissions fails.
     pub fn bind(path: &Path) -> Result<Self> {
         ensure_parent_dir(path)?;
         match fs::symlink_metadata(path) {
@@ -259,32 +363,41 @@ impl IpcServer {
         }
         let listener = UnixListener::bind(path)
             .with_context(|| format!("failed to bind IPC socket {}", path.display()))?;
+        if let Err(err) = fs::set_permissions(path, Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(path);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to restrict permissions on IPC socket {}",
+                    path.display()
+                )
+            });
+        }
         Ok(Self {
             listener,
             path: path.to_path_buf(),
         })
     }
 
-    /// Accept one client connection and decode a single bounded JSON-line [`IpcRequest`].
+    /// Accept one raw client connection. Cancellation-safe for use in `tokio::select!`.
     ///
     /// # Errors
-    /// Returns an error if accepting fails, if the client disconnects before sending a line,
-    /// if the line exceeds [`MAX_IPC_LINE_BYTES`], or if JSON decoding fails.
-    pub async fn accept_one(&self) -> Result<(IpcRequest, IpcResponder)> {
+    /// Returns an error if accepting on the underlying Unix listener fails.
+    pub async fn accept(&self) -> Result<IpcConnection> {
         let (stream, _addr) = self
             .listener
             .accept()
             .await
             .context("failed to accept IPC connection")?;
-        let mut reader = BufReader::new(stream);
-        let line = read_bounded_line(&mut reader).await?;
-        let req: IpcRequest = serde_json::from_str(&line).context("failed to parse IPC request")?;
-        Ok((
-            req,
-            IpcResponder {
-                stream: reader.into_inner(),
-            },
-        ))
+        Ok(IpcConnection { stream })
+    }
+
+    /// Accept one client connection and decode a single bounded JSON-line [`IpcRequest`].
+    ///
+    /// # Errors
+    /// Returns an error if accepting fails, if reading times out, if the client disconnects before
+    /// sending a line, if the line exceeds [`MAX_IPC_LINE_BYTES`], or if JSON decoding fails.
+    pub async fn accept_one(&self) -> Result<(IpcRequest, IpcResponder)> {
+        self.accept().await?.read_request().await
     }
 }
 
@@ -392,6 +505,7 @@ mod tests {
         const fn assert_send<T: Send>() {}
         assert_send::<InstanceLock>();
         assert_send::<IpcServer>();
+        assert_send::<IpcConnection>();
         assert_send::<IpcResponder>();
     };
 
@@ -659,5 +773,132 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[tokio::test]
+    async fn enforces_exact_line_boundary_and_socket_permissions() {
+        let dir = tempdir().expect("tempdir");
+        let sock_path = dir.path().join("better-trayer.sock");
+        let server = IpcServer::bind(&sock_path).expect("bind IPC server");
+
+        let sock_meta = fs::symlink_metadata(&sock_path).expect("socket metadata");
+        assert_eq!(sock_meta.mode() & 0o777, 0o600);
+
+        let base_len = serde_json::to_vec(&IpcRequest::SetVisibility {
+            id: String::new(),
+            visibility: Visibility::Visible,
+        })
+        .expect("serialize base")
+        .len();
+        let exact_req = IpcRequest::SetVisibility {
+            id: "a".repeat(MAX_IPC_LINE_BYTES - base_len - 1),
+            visibility: Visibility::Visible,
+        };
+        assert_eq!(
+            serde_json::to_vec(&exact_req)
+                .expect("serialize exact")
+                .len()
+                + 1,
+            MAX_IPC_LINE_BYTES
+        );
+
+        let exact_client = tokio::spawn({
+            let sock_path = sock_path.clone();
+            let exact_req = exact_req.clone();
+            async move { send_request(&sock_path, &exact_req).await }
+        });
+        let conn = server.accept().await.expect("accept exact-boundary client");
+        let (req, responder) = conn
+            .read_request()
+            .await
+            .expect("accept exact MAX_IPC_LINE_BYTES line");
+        assert_eq!(req, exact_req);
+        responder.send(&IpcResponse::Ok).await.expect("send Ok");
+        assert_eq!(
+            exact_client
+                .await
+                .expect("exact client joined")
+                .expect("exact client response"),
+            IpcResponse::Ok
+        );
+
+        let over_req = IpcRequest::SetVisibility {
+            id: "a".repeat(MAX_IPC_LINE_BYTES - base_len),
+            visibility: Visibility::Visible,
+        };
+        let mut over_wire = serde_json::to_vec(&over_req).expect("serialize over");
+        over_wire.push(b'\n');
+        assert_eq!(over_wire.len(), MAX_IPC_LINE_BYTES + 1);
+
+        let over_client = tokio::spawn({
+            let sock_path = sock_path.clone();
+            async move {
+                let mut stream = UnixStream::connect(&sock_path).await.expect("connect");
+                let _ = stream.write_all(&over_wire).await;
+                let _ = stream.flush().await;
+            }
+        });
+        let over_err = server
+            .accept_one()
+            .await
+            .expect_err("MAX_IPC_LINE_BYTES + 1 line must be rejected");
+        assert!(
+            over_err.to_string().contains("exceeds"),
+            "unexpected over-limit error: {over_err:#}"
+        );
+        over_client.await.expect("over client finished");
+    }
+
+    #[tokio::test]
+    async fn private_dir_and_read_request_timeout() {
+        let dir = tempdir().expect("tempdir");
+
+        let private_dir = dir.path().join("runtime-private");
+        ensure_private_dir(&private_dir).expect("create private dir");
+        let meta = fs::symlink_metadata(&private_dir).expect("private dir metadata");
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        assert_eq!(meta.uid(), current_uid());
+
+        fs::set_permissions(&private_dir, Permissions::from_mode(0o755))
+            .expect("loosen private dir mode");
+        ensure_private_dir(&private_dir).expect("tighten private dir mode");
+        assert_eq!(
+            fs::symlink_metadata(&private_dir)
+                .expect("tightened metadata")
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let symlink_dir = dir.path().join("runtime-symlink");
+        unix_fs::symlink(&private_dir, &symlink_dir).expect("create dir symlink");
+        assert!(ensure_private_dir(&symlink_dir).is_err());
+
+        let file_path = dir.path().join("runtime-file");
+        fs::write(&file_path, b"x").expect("write file");
+        assert!(ensure_private_dir(&file_path).is_err());
+
+        let sock_path = private_dir.join("better-trayer.sock");
+        let server = IpcServer::bind(&sock_path).expect("bind IPC server");
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let stalled_client = tokio::spawn({
+            let sock_path = sock_path.clone();
+            async move {
+                let _stream = UnixStream::connect(&sock_path).await.expect("connect");
+                let _ = release_rx.await;
+            }
+        });
+        let conn = server.accept().await.expect("accept stalled client");
+        let timeout_err = conn
+            .read_request_with_timeout(Duration::from_millis(25))
+            .await
+            .expect_err("stalled client must time out");
+        assert!(
+            timeout_err.to_string().contains("timed out"),
+            "unexpected timeout error: {timeout_err:#}"
+        );
+        let _ = release_tx.send(());
+        stalled_client.await.expect("stalled client finished");
     }
 }
