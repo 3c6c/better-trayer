@@ -227,38 +227,34 @@ impl ThemeConfig {
         let json_tokens = self.load_colors_json();
         let obj = json_tokens.as_ref();
 
-        apply_token(&mut palette.bg, "bg", obj, self.bg.as_deref());
-        apply_token(
-            &mut palette.surface,
-            "surface",
-            obj,
-            self.surface.as_deref(),
+        macro_rules! apply {
+            ($($field:ident),+ $(,)?) => {
+                $(apply_token(&mut palette.$field, stringify!($field), obj, self.$field.as_deref());)+
+            };
+        }
+        apply!(
+            bg,
+            surface,
+            border,
+            fg,
+            muted,
+            accent,
+            accent_bright,
+            on_accent,
+            green,
+            yellow,
+            red,
         );
-        apply_token(&mut palette.border, "border", obj, self.border.as_deref());
-        apply_token(&mut palette.fg, "fg", obj, self.fg.as_deref());
-        apply_token(&mut palette.muted, "muted", obj, self.muted.as_deref());
-        apply_token(&mut palette.accent, "accent", obj, self.accent.as_deref());
-        apply_token(
-            &mut palette.accent_bright,
-            "accent_bright",
-            obj,
-            self.accent_bright.as_deref(),
-        );
-        apply_token(
-            &mut palette.on_accent,
-            "on_accent",
-            obj,
-            self.on_accent.as_deref(),
-        );
-        apply_token(&mut palette.green, "green", obj, self.green.as_deref());
-        apply_token(&mut palette.yellow, "yellow", obj, self.yellow.as_deref());
-        apply_token(&mut palette.red, "red", obj, self.red.as_deref());
 
         palette
     }
 
     fn load_colors_json(&self) -> Option<Map<String, Value>> {
-        let path = expand_tilde(self.colors_file.as_deref()?);
+        let raw_path = self.colors_file.as_deref()?;
+        if raw_path.as_os_str().is_empty() {
+            return None;
+        }
+        let path = expand_tilde(raw_path);
         let raw = match fs::read_to_string(&path) {
             Ok(raw) => raw,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
@@ -287,10 +283,12 @@ fn apply_token(
     json: Option<&Map<String, Value>>,
     override_hex: Option<&str>,
 ) {
-    if let Some(raw) = json.and_then(|m| m.get(token)).and_then(Value::as_str)
-        && let Some(color) = Color::from_hex(raw)
-    {
-        *slot = color;
+    if let Some(val) = json.and_then(|m| m.get(token)) {
+        if let Some(color) = val.as_str().and_then(Color::from_hex) {
+            *slot = color;
+        } else {
+            tracing::warn!(token, value = %val, "ignoring invalid hex color in theme JSON");
+        }
     }
     if let Some(raw) = override_hex {
         if let Some(color) = Color::from_hex(raw) {
@@ -350,20 +348,30 @@ impl Config {
         };
     }
 
+    fn load_if_exists(path: &Path) -> Result<Option<Self>> {
+        match fs::read_to_string(path) {
+            Ok(raw) => {
+                let mut cfg: Self = toml::from_str(&raw)
+                    .with_context(|| format!("failed to parse config {}", path.display()))?;
+                cfg.clamp_bounds();
+                Ok(Some(cfg))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => {
+                Err(err).with_context(|| format!("failed to read config {}", path.display()))
+            }
+        }
+    }
+
     /// Load config from `path`, returning clamped defaults if the file does not exist.
     ///
     /// # Errors
     /// Returns an error if the file exists but cannot be read or parsed as valid TOML.
     pub fn load_or_default(path: &Path) -> Result<Self> {
-        let mut cfg = match fs::read_to_string(path) {
-            Ok(raw) => toml::from_str(&raw)
-                .with_context(|| format!("failed to parse config {}", path.display()))?,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Self::default(),
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to read config {}", path.display()));
-            }
-        };
+        if let Some(cfg) = Self::load_if_exists(path)? {
+            return Ok(cfg);
+        }
+        let mut cfg = Self::default();
         cfg.clamp_bounds();
         Ok(cfg)
     }
@@ -371,25 +379,22 @@ impl Config {
     /// Load config from `path`, or write clamped defaults atomically if missing.
     ///
     /// # Errors
-    /// Returns an error if reading, parsing, or creating the config file fails.
+    /// Returns an error if reading, parsing, or creating the config file fails, or if a dangling
+    /// symlink already occupies `path`.
     pub fn load_or_create(path: &Path) -> Result<Self> {
-        match fs::read_to_string(path) {
-            Ok(raw) => {
-                let mut cfg: Self = toml::from_str(&raw)
-                    .with_context(|| format!("failed to parse config {}", path.display()))?;
-                cfg.clamp_bounds();
-                Ok(cfg)
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let mut cfg = Self::default();
-                cfg.clamp_bounds();
-                cfg.save_atomic(path)?;
-                Ok(cfg)
-            }
-            Err(err) => {
-                Err(err).with_context(|| format!("failed to read config {}", path.display()))
-            }
+        if let Some(cfg) = Self::load_if_exists(path)? {
+            return Ok(cfg);
         }
+        if fs::symlink_metadata(path).is_ok() {
+            bail!(
+                "refusing to overwrite dangling symlink at {}",
+                path.display()
+            );
+        }
+        let mut cfg = Self::default();
+        cfg.clamp_bounds();
+        cfg.save_atomic(path)?;
+        Ok(cfg)
     }
 
     /// Persist a clamped copy of this config atomically as pretty-printed TOML.
@@ -466,11 +471,12 @@ impl KnownAppsStore {
         write_atomic(path, serialized.as_bytes())
     }
 
-    /// Upsert a seen-app record by `id`, preserving existing non-empty `argv` and `icon`
+    /// Upsert a seen-app record by `id`, preserving existing non-empty `name`, `argv`, and `icon`
     /// when the incoming record omits them.
-    pub fn record(&mut self, rec: KnownAppRecord) {
+    pub fn record(&mut self, mut rec: KnownAppRecord) {
+        rec.icon = rec.icon.filter(|icon| !icon.trim().is_empty());
         if let Some(existing) = self.apps.iter_mut().find(|a| a.id == rec.id) {
-            if !rec.name.is_empty() {
+            if !rec.name.trim().is_empty() {
                 existing.name = rec.name;
             }
             if !rec.argv.is_empty() {
@@ -479,7 +485,7 @@ impl KnownAppsStore {
             if rec.icon.is_some() {
                 existing.icon = rec.icon;
             }
-            existing.last_seen_unix = rec.last_seen_unix;
+            existing.last_seen_unix = existing.last_seen_unix.max(rec.last_seen_unix);
         } else {
             self.apps.push(rec);
         }
@@ -487,15 +493,15 @@ impl KnownAppsStore {
 }
 
 fn xdg_dir(env_var: &str, fallback_rel: &str) -> Option<PathBuf> {
-    if let Ok(val) = env::var(env_var)
-        && !val.is_empty()
-    {
-        return Some(PathBuf::from(val));
+    if let Some(val) = env::var_os(env_var) {
+        let path = PathBuf::from(val);
+        if path.is_absolute() {
+            return Some(path);
+        }
     }
-    env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(fallback_rel))
+    env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(fallback_rel))
 }
 
 /// Default config path: `$XDG_CONFIG_HOME/better-trayer/config.toml` or `~/.config/better-trayer/config.toml`.
@@ -526,7 +532,7 @@ pub fn default_thm_colors_path() -> Option<PathBuf> {
 #[must_use]
 pub fn expand_tilde(path: &Path) -> PathBuf {
     if let Ok(rest) = path.strip_prefix("~")
-        && let Ok(home) = env::var("HOME")
+        && let Some(home) = env::var_os("HOME")
         && !home.is_empty()
     {
         return PathBuf::from(home).join(rest);
@@ -552,18 +558,38 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create directory {}", parent.display()))?;
 
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_name = OsString::from(".");
-    tmp_name.push(file_name);
-    tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
-    let tmp_path = parent.join(tmp_name);
-
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
+    let mut created = None;
+    for _ in 0..64 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let candidate = parent.join(tmp_name);
+        match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp_path)
-            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to create temp file {}", candidate.display())
+                });
+            }
+        }
+    }
+    let Some((tmp_path, mut file)) = created else {
+        bail!(
+            "failed to allocate unique temp file for {} after 64 attempts",
+            path.display()
+        );
+    };
+
+    let result = (|| -> Result<()> {
         file.write_all(content)
             .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
         file.sync_all()
@@ -732,5 +758,122 @@ visibility = "hidden"
             .collect();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0], "config.toml");
+    }
+
+    #[test]
+    fn known_apps_record_ignores_empty_and_whitespace_icon() {
+        let mut store = KnownAppsStore::default();
+        let key_empty = AppKey::try_new("emptyicon").expect("valid key");
+        store.record(KnownAppRecord {
+            id: key_empty.clone(),
+            name: "Empty Icon".to_owned(),
+            argv: vec!["emptyicon".to_owned()],
+            icon: Some("   ".to_owned()),
+            last_seen_unix: 100,
+        });
+        assert_eq!(store.apps[0].icon, None);
+
+        let key = AppKey::try_new("copyq").expect("valid key");
+        store.record(KnownAppRecord {
+            id: key.clone(),
+            name: "CopyQ".to_owned(),
+            argv: vec!["copyq".to_owned()],
+            icon: Some("copyq".to_owned()),
+            last_seen_unix: 500,
+        });
+        store.record(KnownAppRecord {
+            id: key.clone(),
+            name: "  ".to_owned(),
+            argv: vec![],
+            icon: Some(String::new()),
+            last_seen_unix: 300,
+        });
+        store.record(KnownAppRecord {
+            id: key.clone(),
+            name: String::new(),
+            argv: vec![],
+            icon: Some(" \t ".to_owned()),
+            last_seen_unix: 400,
+        });
+
+        let rec = store.apps.iter().find(|a| a.id == key).expect("copyq");
+        assert_eq!(rec.name, "CopyQ");
+        assert_eq!(rec.argv, vec!["copyq"]);
+        assert_eq!(rec.icon.as_deref(), Some("copyq"));
+        assert_eq!(rec.last_seen_unix, 500);
+    }
+
+    #[test]
+    fn write_atomic_rejects_missing_file_name_and_retries_existing_tmp() {
+        assert!(write_atomic(Path::new("."), b"x").is_err());
+        assert!(write_atomic(Path::new("/"), b"x").is_err());
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let pid = std::process::id();
+        let start = TMP_COUNTER.load(Ordering::Relaxed);
+
+        let mut decoys = Vec::new();
+        for seq in std::iter::once(0).chain(start..start + 16) {
+            let decoy = dir.path().join(format!(".config.toml.{pid}.{seq}.tmp"));
+            fs::write(&decoy, b"keep").expect("write decoy tmp");
+            decoys.push(decoy);
+        }
+
+        write_atomic(&path, b"fresh").expect("write_atomic retries past collisions");
+        assert_eq!(fs::read(&path).expect("read target"), b"fresh");
+        for decoy in &decoys {
+            assert_eq!(fs::read(decoy).expect("decoy preserved"), b"keep");
+        }
+    }
+
+    #[test]
+    fn config_load_propagates_malformed_toml_and_guards_dangling_symlink() {
+        let dir = tempdir().expect("tempdir");
+
+        let malformed = dir.path().join("bad.toml");
+        fs::write(&malformed, "[bar\nheight = ???").expect("write malformed toml");
+        assert!(Config::load_or_default(&malformed).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("dangling.toml");
+            let missing_target = dir.path().join("nonexistent-target.toml");
+            std::os::unix::fs::symlink(&missing_target, &link).expect("create dangling symlink");
+
+            assert!(Config::load_or_create(&link).is_err());
+            assert!(
+                fs::symlink_metadata(&link)
+                    .expect("symlink metadata")
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(!missing_target.exists());
+        }
+    }
+
+    #[test]
+    fn color_from_hex_rejects_invalid_and_non_ascii() {
+        assert_eq!(
+            Color::from_hex(" #0a1B2c "),
+            Some(Color::rgb(0x0a, 0x1b, 0x2c))
+        );
+        assert_eq!(
+            Color::from_hex("0a1b2c80"),
+            Some(Color::rgba(0x0a, 0x1b, 0x2c, 0x80))
+        );
+        for invalid in [
+            "",
+            "#",
+            "#fff",
+            "#1234567",
+            "#123456789",
+            "#zzzzzz",
+            "#+12345",
+            "#éééééé",
+            "#🦀🦀",
+        ] {
+            assert_eq!(Color::from_hex(invalid), None, "should reject {invalid:?}");
+        }
     }
 }
