@@ -792,9 +792,12 @@ impl X11Platform {
                 .ok()
                 .and_then(|cookie| cookie.reply().ok());
             match grab.map(|reply| reply.status) {
-                Some(GrabStatus::SUCCESS) => self.surfaced.pointer_grabbed = true,
-                _ => {
-                    tracing::warn!("failed to grab pointer for menu dismissal");
+                Some(GrabStatus::SUCCESS) => {
+                    tracing::debug!("pointer grab active for menu dismissal");
+                    self.surfaced.pointer_grabbed = true;
+                }
+                status => {
+                    tracing::warn!(?status, "failed to grab pointer for menu dismissal");
                 }
             }
         }
@@ -933,6 +936,10 @@ impl X11Platform {
         }
         if win == self.drawer_win {
             return Some(SurfaceKind::Drawer);
+        }
+        if win == self.root && !self.menu_windows.is_empty() {
+            // Outside click while a context menu is open (pointer grab routes it to root).
+            return Some(SurfaceKind::Root);
         }
         self.menu_windows
             .iter()

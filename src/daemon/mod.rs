@@ -438,6 +438,14 @@ impl DaemonController {
                 }
             }
             UiAction::ActivateSni { key, button, x, y } => {
+                // Any SNI activation closes an open menu; a repeated right-click on the same
+                // app toggles the menu closed instead of reopening (HANDOFF.md §6).
+                if let Some(menu) = self.active_menu.take() {
+                    self.dirty.menu = true;
+                    if button == MouseButton::Right && menu.key == key {
+                        return ActionEffect::None;
+                    }
+                }
                 return ActionEffect::ActivateSni { key, button, x, y };
             }
             UiAction::ScrollSni { key, delta, axis } => {
