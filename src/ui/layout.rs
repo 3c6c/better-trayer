@@ -638,6 +638,8 @@ fn layout_drawer_customize(
         content_y += LayoutMetrics::SECTION_HEADING_H;
 
         for (item_index, item) in filtered {
+            // Remote XEmbed entries (embedded mode) live in the bar's own tray: nothing to move/hide.
+            let manageable = !item.remote;
             let row_rect = RectI32::new(border + pad_x, content_y, row_w, LayoutMetrics::ROW_H);
             let icon_rect = RectI32::new(
                 row_rect.x + LayoutMetrics::ROW_PAD_X,
@@ -761,6 +763,10 @@ fn layout_drawer_customize(
                         is_danger_hover: false,
                     });
                 }
+            }
+
+            if !manageable {
+                buttons.clear();
             }
 
             let buttons_left = buttons.iter().map(|b| b.rect.x).min().unwrap_or(right_edge);
@@ -1302,6 +1308,7 @@ mod tests {
             protocol,
             launch_error: None,
             disabled: false,
+            remote: false,
         }
     }
 

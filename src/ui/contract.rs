@@ -290,6 +290,8 @@ pub struct UiItem {
     pub protocol: ItemProtocol,
     pub launch_error: Option<String>,
     pub disabled: bool,
+    /// Live `XEmbed` app hosted by an external tray (embedded mode): clicks are forwarded via XTEST.
+    pub remote: bool,
 }
 
 impl UiItem {
@@ -497,6 +499,7 @@ pub enum UiAction {
         name: String,
         command: String,
     },
+    ClickExternalXEmbed(AppKey),
     OpenSubmenu(i32),
     CloseSubmenu,
     SelectMenuItem(i32),

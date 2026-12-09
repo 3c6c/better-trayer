@@ -1,5 +1,6 @@
 //! X11 platform backend (`x11rb`): dock strip, drawer popup, menu/tooltip popups, and `XEmbed` sync.
 
+use std::collections::HashMap;
 use std::os::fd::{AsRawFd, RawFd};
 
 use anyhow::{Context, Result};
@@ -19,7 +20,8 @@ use crate::icons::RasterIcon;
 use crate::model::AppKey;
 use crate::platform::{PlatformEvent, SurfaceKind};
 use crate::protocol::xembed::{
-    TrayAtoms, TrayClient, TraySelectionMode, XEmbedHost, find_argb_visual,
+    DockedXEmbedClient, TrayAtoms, TrayClient, TraySelectionMode, XEmbedHost, find_argb_visual,
+    resolve_window_identity, snapshot_window_rgba,
 };
 use crate::ui::contract::{DrawerMode, LayoutMetrics, MouseButton, RectI32, ScrollAxis};
 use crate::ui::input::KeyInput;
@@ -78,6 +80,10 @@ pub struct X11Platform {
     xembed: Option<XEmbedHost>,
     /// Embedded client state; `Some` when docked into an external tray (e.g. Polybar's tray).
     embedded: Option<TrayClient>,
+    /// Live `XEmbed` icons currently hosted by the external tray (embedded mode remote entries).
+    external: HashMap<AppKey, Window>,
+    /// Atoms of the tray selection (embedded mode scans need them without a host).
+    tray_atoms: Option<TrayAtoms>,
     /// Icon-window GC in embedded mode.
     embedded_gc: Option<Gcontext>,
     strip_win: Window,
@@ -134,6 +140,7 @@ impl X11Platform {
         let work_area = query_monitor_geometry(&conn, screen_num, &bar.monitor);
         let _ = randr::select_input(&conn, root, randr::NotifyMask::SCREEN_CHANGE);
 
+        let tray_atoms = TrayAtoms::intern(&conn, screen_num).ok();
         let client = TrayClient::dock(&conn, screen_num, root, argb)
             .context("docking better-trayer icon into the running tray")?;
         let icon_win = client.window;
@@ -171,6 +178,8 @@ impl X11Platform {
             atoms,
             xembed: None,
             embedded: Some(client),
+            external: HashMap::new(),
+            tray_atoms,
             embedded_gc: Some(embedded_gc),
             strip_win: x11rb::NONE,
             strip_gc: 0,
@@ -318,6 +327,8 @@ impl X11Platform {
             atoms,
             xembed: Some(xembed),
             embedded: None,
+            external: HashMap::new(),
+            tray_atoms: None,
             embedded_gc: None,
             strip_win,
             strip_gc,
@@ -368,6 +379,158 @@ impl X11Platform {
     pub fn snapshot_xembed_icon(&self, key: &AppKey) -> Option<RasterIcon> {
         let win = self.xembed.as_ref()?.window_for_key(key)?;
         self.xembed.as_ref()?.snapshot_icon_rgba(&self.conn, win)
+    }
+
+    /// Scan the external tray owner's window tree for live `XEmbed` icons (embedded mode).
+    ///
+    /// Returns the resolved identity of every icon currently hosted by the external tray
+    /// (e.g. `ktts` docked into Polybar). Also refreshes the cached window per [`AppKey`].
+    ///
+    /// # Errors
+    /// Returns an error if flushing the X11 connection fails.
+    pub fn scan_external_xembed(&mut self) -> Result<Vec<DockedXEmbedClient>> {
+        let Some(atoms) = self.tray_atoms else {
+            return Ok(Vec::new());
+        };
+        let Some(owner) = self
+            .conn
+            .get_selection_owner(atoms.tray_selection)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.owner)
+            .filter(|&owner| owner != x11rb::NONE)
+        else {
+            self.external.clear();
+            return Ok(Vec::new());
+        };
+
+        // Walk ONLY the tray owner's subtree: the desktop-wide tree can contain hundreds of
+        // unrelated windows (Electron apps, docks) that would exhaust the scan budget before
+        // ever reaching the tray slots.
+        let mut found = Vec::new();
+        let mut frontier = vec![(owner, 0usize)];
+        let mut scanned = 0usize;
+        let mut windows: HashMap<AppKey, Window> = HashMap::new();
+
+        while let Some((win, depth)) = frontier.pop() {
+            scanned += 1;
+            if scanned > 512 {
+                break;
+            }
+            // Skip our own embedded icon: it carries `_XEMBED_INFO` but is not an app.
+            if self.embedded.as_ref().is_some_and(|tc| win == tc.window) {
+                continue;
+            }
+
+            let has_xembed_info = self
+                .conn
+                .get_property(false, win, atoms.xembed_info, AtomEnum::ANY, 0, 2)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|reply| !reply.value.is_empty());
+
+            if has_xembed_info {
+                let client = resolve_window_identity(&self.conn, win, atoms);
+                windows.insert(client.key.clone(), win);
+                found.push(client);
+                continue;
+            }
+
+            if depth < 5
+                && let Ok(children) = self
+                    .conn
+                    .query_tree(win)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .map(|reply| reply.children)
+                    .ok_or_else(|| anyhow::anyhow!("query_tree"))
+            {
+                for child in children {
+                    frontier.push((child, depth + 1));
+                }
+            }
+        }
+
+        self.external = windows;
+        self.conn.flush()?;
+        Ok(found)
+    }
+
+    /// Best-effort pixel capture of an external tray icon (embedded mode drawer entries).
+    #[must_use]
+    pub fn snapshot_external_icon(&self, key: &AppKey) -> Option<RasterIcon> {
+        let win = self.external.get(key)?;
+        snapshot_window_rgba(&self.conn, *win)
+    }
+
+    /// Forward a click to a live external tray icon via `XTest` at its real position, so the
+    /// application opens its own popup exactly as if the user had clicked its tray icon.
+    ///
+    /// # Errors
+    /// Returns an error when the icon is unknown or the X11 request fails.
+    pub fn click_external_xembed(&mut self, key: &AppKey) -> Result<()> {
+        tracing::debug!(%key, "forwarding click to external tray icon");
+        let Some(&win) = self.external.get(key) else {
+            anyhow::bail!("no live external icon for {key}");
+        };
+        let geom = self
+            .conn
+            .get_geometry(win)?
+            .reply()
+            .context("reading external icon geometry")?;
+        let coords = self
+            .conn
+            .translate_coordinates(
+                win,
+                self.root,
+                i16::try_from(geom.width / 2).unwrap_or(0),
+                i16::try_from(geom.height / 2).unwrap_or(0),
+            )?
+            .reply()
+            .context("translating external icon position")?;
+        // `translate_coordinates` was given the icon-center point, so dst is already the center.
+        let x = i32::from(coords.dst_x);
+        let y = i32::from(coords.dst_y);
+        let (x, y) = (
+            i16::try_from(x).unwrap_or(i16::MAX),
+            i16::try_from(y).unwrap_or(i16::MAX),
+        );
+
+        // Mirror a real user click exactly like `xdotool` does: warp the real pointer to the
+        // icon position (generating the enter/motion events toolkits expect), then press and
+        // release button 1 via XTest at the current pointer position.
+        // dest_window = root makes (x, y) absolute screen coordinates; src = NONE skips the
+        // source rectangle so no relative offset logic applies.
+        self.conn
+            .warp_pointer(x11rb::NONE, self.root, 0, 0, 0, 0, x, y)
+            .context("warping pointer to external tray icon")?;
+        self.conn.flush()?;
+        x11rb::protocol::xtest::fake_input(
+            &self.conn,
+            x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
+            1,
+            0,
+            self.root,
+            0,
+            0,
+            0,
+        )?;
+        x11rb::protocol::xtest::fake_input(
+            &self.conn,
+            x11rb::protocol::xproto::BUTTON_RELEASE_EVENT,
+            1,
+            0,
+            self.root,
+            0,
+            0,
+            0,
+        )?;
+        self.conn.flush()?;
+        tracing::debug!(
+            window = format_args!("0x{win:x}"),
+            "external click forwarded"
+        );
+        Ok(())
     }
 
     /// Park a specific `XEmbed` window offscreen without destroying it.

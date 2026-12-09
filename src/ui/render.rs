@@ -1564,6 +1564,7 @@ mod tests {
             protocol: ItemProtocol::XEmbed,
             launch_error: None,
             disabled: false,
+            remote: false,
         });
         snap.drawer_items.push(UiItem {
             key: AppKey::try_new("ktts").unwrap(),
@@ -1575,6 +1576,7 @@ mod tests {
             protocol: ItemProtocol::LauncherOnly,
             launch_error: None,
             disabled: false,
+            remote: false,
         });
 
         let strip_l = layout_strip(&snap.strip_items, true, false, &metrics);

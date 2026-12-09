@@ -448,45 +448,7 @@ impl XEmbedHost {
         conn: &C,
         window: Window,
     ) -> Option<RasterIcon> {
-        let geom = conn.get_geometry(window).ok()?.reply().ok()?;
-        let w = u32::from(geom.width);
-        let h = u32::from(geom.height);
-        if w == 0 || h == 0 || w > 256 || h > 256 {
-            return None;
-        }
-        let reply = conn
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                window,
-                0,
-                0,
-                geom.width,
-                geom.height,
-                u32::MAX,
-            )
-            .ok()?
-            .reply()
-            .ok()?;
-        let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-        if reply.data.len() != expected {
-            return None;
-        }
-        // X11 ZPixmap (24/32-bit little-endian) stores [B, G, R, A/pad].
-        let mut rgba = vec![0u8; expected];
-        let has_alpha = reply.depth == 32;
-        let (src_chunks, _) = reply.data.as_chunks::<4>();
-        let (dst_chunks, _) = rgba.as_chunks_mut::<4>();
-        for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = if has_alpha { s[3] } else { 255 };
-        }
-        Some(RasterIcon {
-            width: w,
-            height: h,
-            pixels: rgba.into(),
-        })
+        snapshot_window_rgba(conn, window)
     }
 
     /// Remove a client when it emits `DestroyNotify`.
@@ -687,6 +649,50 @@ impl TrayClient {
     }
 }
 
+/// Best-effort capture of any X11 window's current contents as straight RGBA8888.
+#[must_use]
+pub fn snapshot_window_rgba<C: Connection>(conn: &C, window: Window) -> Option<RasterIcon> {
+    let geom = conn.get_geometry(window).ok()?.reply().ok()?;
+    let w = u32::from(geom.width);
+    let h = u32::from(geom.height);
+    if w == 0 || h == 0 || w > 256 || h > 256 {
+        return None;
+    }
+    let reply = conn
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            window,
+            0,
+            0,
+            geom.width,
+            geom.height,
+            u32::MAX,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if reply.data.len() != expected {
+        return None;
+    }
+    // X11 ZPixmap (24/32-bit little-endian) stores [B, G, R, A/pad].
+    let mut rgba = vec![0u8; expected];
+    let has_alpha = reply.depth == 32;
+    let (src_chunks, _) = reply.data.as_chunks::<4>();
+    let (dst_chunks, _) = rgba.as_chunks_mut::<4>();
+    for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = if has_alpha { s[3] } else { 255 };
+    }
+    Some(RasterIcon {
+        width: w,
+        height: h,
+        pixels: rgba.into(),
+    })
+}
+
 pub(crate) fn find_argb_visual<C: Connection>(
     conn: &C,
     screen_num: usize,
@@ -749,7 +755,7 @@ fn create_helper_window<C: Connection>(
 }
 
 /// Resolve stable identity (`WM_CLASS` -> `XRes` PID -> `/proc/<pid>/exe` -> window fallback).
-fn resolve_window_identity<C: Connection>(
+pub(crate) fn resolve_window_identity<C: Connection>(
     conn: &C,
     window: Window,
     atoms: TrayAtoms,

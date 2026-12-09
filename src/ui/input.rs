@@ -114,6 +114,10 @@ pub fn resolve_click(
             if item.disabled {
                 return None;
             }
+            if item.remote && button == MouseButton::Left {
+                // Live XEmbed app hosted by the external bar tray: forward the click.
+                return Some(UiAction::ClickExternalXEmbed(key.clone()));
+            }
             match item.protocol {
                 ItemProtocol::XEmbed => None, // Native X11 child handles its own clicks directly.
                 ItemProtocol::LauncherOnly => {
@@ -373,6 +377,7 @@ mod tests {
             protocol: ItemProtocol::XEmbed,
             launch_error: None,
             disabled: false,
+            remote: false,
         });
         let layout = layout_drawer(&snap, &LayoutMetrics::default(), (1920, 1080));
         let cell = &layout.grid_cells[0].cell_rect;

@@ -118,6 +118,37 @@ impl Platform {
         }
     }
 
+    /// Scan the external tray owner for live `XEmbed` icons (embedded mode only).
+    ///
+    /// # Errors
+    /// Returns an error on display connection failure.
+    pub fn scan_external_xembed(&mut self) -> Result<Vec<DockedXEmbedClient>> {
+        match self {
+            Self::X11(p) => p.scan_external_xembed(),
+            Self::Wayland(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// Pixel snapshot of a live external tray icon (embedded mode only).
+    #[must_use]
+    pub fn snapshot_external_icon(&self, key: &AppKey) -> Option<RasterIcon> {
+        match self {
+            Self::X11(p) => p.snapshot_external_icon(key),
+            Self::Wayland(_) => None,
+        }
+    }
+
+    /// Forward a click to a live external tray icon via `XTest` (embedded mode only).
+    ///
+    /// # Errors
+    /// Returns an error on X11 request failure.
+    pub fn click_external_xembed(&mut self, key: &AppKey) -> Result<()> {
+        match self {
+            Self::X11(p) => p.click_external_xembed(key),
+            Self::Wayland(_) => Ok(()),
+        }
+    }
+
     /// Current pixel size of the embedded icon window (host mode returns the default).
     #[must_use]
     pub fn embedded_icon_size(&self) -> i32 {

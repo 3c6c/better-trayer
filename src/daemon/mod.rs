@@ -415,6 +415,7 @@ impl DaemonController {
                 self.dirty.drawer = true;
             }
             UiAction::LaunchStopped(key) => {
+                tracing::debug!(%key, "launch requested");
                 let Some(item) = self.state.get(&key) else {
                     return ActionEffect::None;
                 };
@@ -441,6 +442,9 @@ impl DaemonController {
             }
             UiAction::ScrollSni { key, delta, axis } => {
                 return ActionEffect::ScrollSni { key, delta, axis };
+            }
+            UiAction::ClickExternalXEmbed(key) => {
+                return ActionEffect::ClickExternal(key);
             }
             UiAction::OpenSubmenu(id) => {
                 if let Some(menu) = &mut self.active_menu
@@ -499,31 +503,38 @@ impl DaemonController {
         merge_detected(&seen, &self.scanned_apps, &managed)
     }
 
+    /// Reconcile embedded-mode externals: drop model entries whose live icon vanished.
+    pub fn sync_embedded_externals(&mut self, live: &std::collections::HashSet<AppKey>) {
+        if !self.embedded {
+            return;
+        }
+        let stale: Vec<AppKey> = self
+            .state
+            .all_items()
+            .into_iter()
+            .filter(|it| it.protocol == ItemProtocol::XEmbed && !live.contains(&it.key))
+            .map(|it| it.key.clone())
+            .collect();
+        for key in stale {
+            self.on_xembed_destroyed(&key);
+        }
+    }
+
     /// Build a complete immutable [`UiSnapshot`] for rendering.
     pub fn build_snapshot(&mut self) -> UiSnapshot {
         let icon_sz = self.metrics.icon_size.max(16) as u32;
         let row_icon_sz = LayoutMetrics::ROW_ICON as u32;
         let in_customize = matches!(self.mode, DrawerMode::Customize | DrawerMode::AddCustom);
 
-        let strip_filtered: Vec<TrayItem> = self
-            .state
-            .visible_items()
-            .into_iter()
-            .filter(|it| !(self.embedded && it.protocol == ItemProtocol::XEmbed))
-            .cloned()
-            .collect();
+        let strip_filtered: Vec<TrayItem> =
+            self.state.visible_items().into_iter().cloned().collect();
         let strip_items: Vec<UiItem> = strip_filtered
             .iter()
             .map(|it| self.make_ui_item(it, icon_sz, false))
             .collect();
 
-        let drawer_filtered: Vec<TrayItem> = self
-            .state
-            .collapsed_items()
-            .into_iter()
-            .filter(|it| !(self.embedded && it.protocol == ItemProtocol::XEmbed))
-            .cloned()
-            .collect();
+        let drawer_filtered: Vec<TrayItem> =
+            self.state.collapsed_items().into_iter().cloned().collect();
         let drawer_items: Vec<UiItem> = drawer_filtered
             .iter()
             .map(|it| {
@@ -535,13 +546,8 @@ impl DaemonController {
             })
             .collect();
 
-        let hidden_filtered: Vec<TrayItem> = self
-            .state
-            .hidden_items()
-            .into_iter()
-            .filter(|it| !(self.embedded && it.protocol == ItemProtocol::XEmbed))
-            .cloned()
-            .collect();
+        let hidden_filtered: Vec<TrayItem> =
+            self.state.hidden_items().into_iter().cloned().collect();
         let hidden_items: Vec<UiItem> = hidden_filtered
             .iter()
             .map(|it| self.make_ui_item(it, row_icon_sz, true))
@@ -570,6 +576,7 @@ impl DaemonController {
                     protocol: ItemProtocol::LauncherOnly,
                     launch_error: None,
                     disabled: false,
+                    remote: false,
                 }
             })
             .collect();
@@ -597,7 +604,8 @@ impl DaemonController {
     }
 
     fn make_ui_item(&mut self, item: &TrayItem, size: u32, force_raster: bool) -> UiItem {
-        let icon = if item.protocol == ItemProtocol::XEmbed && !force_raster {
+        let remote = self.embedded && item.protocol == ItemProtocol::XEmbed;
+        let icon = if item.protocol == ItemProtocol::XEmbed && !force_raster && !self.embedded {
             IconSource::XEmbedSlot
         } else if let Some(sni) = self.sni_items.get(&item.key).cloned() {
             sni.resolve_icon(&mut self.icon_cache, size)
@@ -640,6 +648,7 @@ impl DaemonController {
             protocol: item.protocol,
             launch_error: self.launch_errors.get(&item.key).cloned(),
             disabled: false,
+            remote,
         }
     }
 
@@ -690,6 +699,7 @@ pub enum ActionEffect {
         path: String,
         item_id: i32,
     },
+    ClickExternal(AppKey),
 }
 
 /// Run the single-threaded event-driven `better-trayer` daemon until terminated.
@@ -764,6 +774,9 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
 
         let mut renderer = Renderer::new();
         ctrl.embedded = platform.is_embedded_icon();
+        if ctrl.embedded {
+            scan_embedded_externals(&mut platform, &mut ctrl);
+        }
         let initial_snap = ctrl.build_snapshot();
         let mut strip_layout = if platform.is_embedded_icon() {
             crate::ui::layout::layout_embedded_icon(
@@ -804,8 +817,57 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
         let mut sig_chld = signal(SignalKind::child())?;
 
         let mut tooltip_deadline: Option<(Instant, String, (i32, i32))> = None;
+        let mut selection_lost = false;
+
+        macro_rules! process_display_batch {
+            () => {
+                match platform.drain_events() {
+                    Ok(events) => {
+                        let count = events.len();
+                        for ev in events {
+                            let effect = handle_platform_event(
+                                &mut ctrl,
+                                ev,
+                                &strip_layout,
+                                drawer_layout.as_ref(),
+                                &menu_layouts,
+                                &mut tooltip_deadline,
+                                &mut platform,
+                                &mut selection_lost,
+                            );
+                            dispatch_effect(
+                                effect,
+                                &mut ctrl,
+                                &mut platform,
+                                sni_service.as_ref(),
+                                &launch_timeout_tx,
+                            ).await;
+                        }
+                        count
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to drain display events");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        0
+                    }
+                }
+            };
+        }
 
         loop {
+            // Drain and dispatch everything currently pending (socket + x11rb internal queue).
+            process_display_batch!();
+            if selection_lost {
+                tracing::warn!("lost _NET_SYSTEM_TRAY selection; releasing windows cleanly");
+                break;
+            }
+
+            // Embedded mode: keep external tray entries in sync while the drawer is open
+            // (drawer repaints are user-action-driven, so the tree walk stays rare).
+            if platform.is_embedded_icon() && ctrl.drawer_open && ctrl.dirty.drawer {
+                scan_embedded_externals(&mut platform, &mut ctrl);
+            }
+
             // Re-render only dirty surfaces (strictly event-driven, zero idle wakeups).
             if ctrl.dirty.strip || ctrl.dirty.drawer || ctrl.dirty.menu {
                 // Capture XEmbed icon snapshots right before entering Customize so rows show live icons.
@@ -915,6 +977,23 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
                 }
             }
 
+            // x11rb reply() calls during rendering/scanning swallow queued events into its
+            // internal buffer (consuming the socket's EPOLLET edge). Drain until the queue and
+            // socket are both empty, otherwise the daemon parks with unprocessed events forever.
+            loop {
+                let n = process_display_batch!();
+                if selection_lost {
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            if selection_lost {
+                tracing::warn!("lost _NET_SYSTEM_TRAY selection; releasing windows cleanly");
+                break;
+            }
+
             let sleep_tooltip = async {
                 if let Some((deadline, _, _)) = &tooltip_deadline {
                     tokio::time::sleep_until(*deadline).await;
@@ -984,42 +1063,11 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
                 }
                 res = display_fd.readable() => {
                     match res {
-                        Ok(mut guard) => {
-                            guard.clear_ready();
-                            // A single failed poll/present cycle must not kill the daemon.
-                            match platform.drain_events() {
-                                Ok(events) => {
-                                    let mut selection_lost = false;
-                                    for ev in events {
-                                        let effect = handle_platform_event(
-                                            &mut ctrl,
-                                            ev,
-                                            &strip_layout,
-                                            drawer_layout.as_ref(),
-                                            &menu_layouts,
-                                            &mut tooltip_deadline,
-                                            &mut platform,
-                                            &mut selection_lost,
-                                        );
-                                        dispatch_effect(
-                                            effect,
-                                            &mut ctrl,
-                                            &mut platform,
-                                            sni_service.as_ref(),
-                                            &launch_timeout_tx,
-                                        ).await;
-                                    }
-                                    if selection_lost {
-                                        tracing::warn!("lost _NET_SYSTEM_TRAY selection; releasing windows cleanly");
-                                        break;
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::warn!(error = %err, "failed to drain display events");
-                                    tokio::time::sleep(Duration::from_millis(200)).await;
-                                }
-                            }
-                        }
+                        // Readiness only marks the socket as pending; the batch processor below
+                        // drains and dispatches. x11rb reply() calls during processing swallow
+                        // queued events into its internal buffer (consuming the EPOLLET edge),
+                        // so relying on readiness alone can stall the daemon forever.
+                        Ok(mut guard) => guard.clear_ready(),
                         Err(err) => {
                             tracing::error!(error = %err, "display socket readiness failed; shutting down");
                             break;
@@ -1132,7 +1180,12 @@ fn handle_platform_event(
         }
         PlatformEvent::Expose(surface) => {
             match surface {
-                SurfaceKind::Strip => ctrl.dirty.strip = true,
+                SurfaceKind::Strip => {
+                    // Embedded mode: the bar re-exposed our icon, so its position (and possibly
+                    // the whole tray layout) changed — refresh external positions.
+                    scan_embedded_externals(platform, ctrl);
+                    ctrl.dirty.strip = true;
+                }
                 SurfaceKind::Drawer => ctrl.dirty.drawer = ctrl.drawer_open,
                 SurfaceKind::Menu(_) => ctrl.dirty.menu = ctrl.active_menu.is_some(),
             }
@@ -1197,9 +1250,11 @@ fn handle_platform_event(
             button,
             pressed,
         } => {
+            tracing::debug!(?surface, x, y, ?button, pressed, "pointer button event");
             let regions = regions_for_surface(surface, strip_layout, drawer_layout, menu_layouts);
             if pressed {
                 let target = hit_test(regions, x, y).cloned();
+                tracing::debug!(target = ?target, "pointer press hit target");
                 if let Some(t) = &target {
                     match t {
                         HitTarget::FilterInput => ctrl.focused = Some(FocusTarget::FilterInput),
@@ -1354,6 +1409,11 @@ async fn dispatch_effect(
                 let _ = sni.scroll(&key, delta, axis).await;
             }
         }
+        ActionEffect::ClickExternal(key) => {
+            if let Err(err) = platform.click_external_xembed(&key) {
+                tracing::warn!(error = %err, %key, "failed to forward click to external tray icon");
+            }
+        }
         ActionEffect::ActivateMenuItem {
             service,
             path,
@@ -1362,6 +1422,41 @@ async fn dispatch_effect(
             if let Some(sni) = sni {
                 let _ = activate_menu_item(sni.connection(), &service, &path, item_id).await;
             }
+        }
+    }
+}
+
+/// Scan the external tray for live `XEmbed` icons, bind them into the model, and prune stale ones.
+fn scan_embedded_externals(platform: &mut Platform, ctrl: &mut DaemonController) {
+    if !platform.is_embedded_icon() {
+        return;
+    }
+    match platform.scan_external_xembed() {
+        Ok(clients) => {
+            let mut live = std::collections::HashSet::new();
+            for client in clients {
+                live.insert(client.key.clone());
+                let already_live = ctrl.state.get(&client.key).is_some_and(|it| {
+                    it.protocol == crate::model::ItemProtocol::XEmbed
+                        && matches!(it.run_state, crate::model::RunState::Active)
+                });
+                if already_live {
+                    continue;
+                }
+                // Cache the real icon pixels so the drawer renders the live appearance.
+                if let Some(icon) = platform.snapshot_external_icon(&client.key) {
+                    ctrl.icon_cache.insert_snapshot(
+                        client.key.as_str(),
+                        crate::ui::contract::LayoutMetrics::ROW_ICON as u32,
+                        icon,
+                    );
+                }
+                ctrl.on_xembed_docked(client);
+            }
+            ctrl.sync_embedded_externals(&live);
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to scan external tray icons");
         }
     }
 }
