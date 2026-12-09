@@ -227,6 +227,40 @@ pub fn layout_strip(
     }
 }
 
+/// Layout for the embedded single-icon mode: the entire surface is the toggle button, docked
+/// into an external tray (e.g. Polybar's tray module) like any other tray app.
+#[must_use]
+pub fn layout_embedded_icon(size: i32, has_collapsed: bool, has_attention: bool) -> StripLayout {
+    let s = size.clamp(12, 96);
+    let full = RectI32::new(0, 0, s, s);
+    // Existence dot is omitted below 20px to avoid colliding with the chevron (`HANDOFF.md §2`);
+    // the attention dot always keeps a smaller reserved gutter.
+    let show_dot = has_attention || (has_collapsed && s >= 20);
+    let dot_d = if s < 20 {
+        3
+    } else {
+        LayoutMetrics::DOT_DIAMETER
+    };
+    let toggle_dot_rect = if show_dot {
+        Some(RectI32::new(s - dot_d - 2, 2, dot_d, dot_d))
+    } else {
+        None
+    };
+
+    StripLayout {
+        window_size: (s as u32, s as u32),
+        toggle_rect: full,
+        toggle_dot_rect,
+        item_cells: Vec::new(),
+        native_slots: Vec::new(),
+        hit_regions: vec![HitRegion {
+            rect: full,
+            target: HitTarget::DrawerToggle,
+            disabled: false,
+        }],
+    }
+}
+
 /// Layout Surface 2 (Overflow Drawer) in its active mode (`Grid`, `Customize`, or `AddCustom`).
 #[must_use]
 pub fn layout_drawer(
@@ -1384,5 +1418,34 @@ mod tests {
             "anchored rect {rect:?} must stay in monitor"
         );
         assert_eq!(rect.y, toggle.bottom() + LayoutMetrics::ANCHOR_GAP);
+    }
+
+    #[test]
+    fn embedded_icon_layout_covers_surface_and_reports_toggle() {
+        let out = layout_embedded_icon(24, true, false);
+        assert_eq!(out.window_size, (24, 24));
+        assert_eq!(out.toggle_rect, RectI32::new(0, 0, 24, 24));
+        assert!(out.toggle_dot_rect.is_some(), "existence dot at 24px");
+        assert!(
+            out.native_slots.is_empty(),
+            "embedded mode hosts no children"
+        );
+
+        let small = layout_embedded_icon(16, true, false);
+        assert!(
+            small.toggle_dot_rect.is_none(),
+            "existence dot omitted below 20px"
+        );
+        assert!(
+            layout_embedded_icon(16, false, true)
+                .toggle_dot_rect
+                .is_some(),
+            "attention dot kept even at 16px"
+        );
+        assert!(
+            layout_embedded_icon(16, false, false)
+                .toggle_dot_rect
+                .is_none()
+        );
     }
 }

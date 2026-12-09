@@ -107,6 +107,8 @@ pub struct DaemonController {
     pub active_menu: Option<ActiveMenu>,
     pub tooltip: Option<(String, RectI32)>,
     pub dirty: DirtyFlags,
+    /// Embedded single-icon client mode: `XEmbed` apps stay in the external bar's tray.
+    pub embedded: bool,
 }
 
 impl DaemonController {
@@ -166,6 +168,7 @@ impl DaemonController {
                 drawer: false,
                 menu: false,
             },
+            embedded: false,
         })
     }
 
@@ -502,40 +505,46 @@ impl DaemonController {
         let row_icon_sz = LayoutMetrics::ROW_ICON as u32;
         let in_customize = matches!(self.mode, DrawerMode::Customize | DrawerMode::AddCustom);
 
-        let strip_items: Vec<UiItem> = self
+        let strip_filtered: Vec<TrayItem> = self
             .state
             .visible_items()
             .into_iter()
+            .filter(|it| !(self.embedded && it.protocol == ItemProtocol::XEmbed))
             .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|it| self.make_ui_item(&it, icon_sz, false))
+            .collect();
+        let strip_items: Vec<UiItem> = strip_filtered
+            .iter()
+            .map(|it| self.make_ui_item(it, icon_sz, false))
             .collect();
 
-        let drawer_items: Vec<UiItem> = self
+        let drawer_filtered: Vec<TrayItem> = self
             .state
             .collapsed_items()
             .into_iter()
+            .filter(|it| !(self.embedded && it.protocol == ItemProtocol::XEmbed))
             .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
+            .collect();
+        let drawer_items: Vec<UiItem> = drawer_filtered
+            .iter()
             .map(|it| {
                 self.make_ui_item(
-                    &it,
+                    it,
                     if in_customize { row_icon_sz } else { icon_sz },
                     in_customize,
                 )
             })
             .collect();
 
-        let hidden_items: Vec<UiItem> = self
+        let hidden_filtered: Vec<TrayItem> = self
             .state
             .hidden_items()
             .into_iter()
+            .filter(|it| !(self.embedded && it.protocol == ItemProtocol::XEmbed))
             .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|it| self.make_ui_item(&it, row_icon_sz, true))
+            .collect();
+        let hidden_items: Vec<UiItem> = hidden_filtered
+            .iter()
+            .map(|it| self.make_ui_item(it, row_icon_sz, true))
             .collect();
 
         let detected_items: Vec<UiItem> = self
@@ -715,14 +724,24 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
     };
 
     let mut platform = match backend_choice {
-        ActiveBackend::X11 => Platform::X11(Box::new(X11Platform::connect(
-            &ctrl.config.bar,
-            selection_mode,
-        )?)),
+        ActiveBackend::X11 => {
+            // Bar-friendly default: when a tray already owns the selection (Polybar/i3bar tray
+            // module, trayer, ...), dock a single icon into it instead of drawing our own strip.
+            if !opts.replace_tray && X11Platform::tray_owned()? {
+                tracing::info!("existing tray detected; docking better-trayer icon into it");
+                Platform::X11(Box::new(X11Platform::connect_embedded(&ctrl.config.bar)?))
+            } else {
+                Platform::X11(Box::new(X11Platform::connect(
+                    &ctrl.config.bar,
+                    selection_mode,
+                )?))
+            }
+        }
         ActiveBackend::Wayland => {
             Platform::Wayland(Box::new(WaylandPlatform::connect(&ctrl.config.bar)?))
         }
     };
+    ctrl.embedded = platform.is_embedded_icon();
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -744,13 +763,22 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
         let (launch_timeout_tx, mut launch_timeout_rx) = mpsc::unbounded_channel::<AppKey>();
 
         let mut renderer = Renderer::new();
+        ctrl.embedded = platform.is_embedded_icon();
         let initial_snap = ctrl.build_snapshot();
-        let mut strip_layout = layout_strip(
-            &initial_snap.strip_items,
-            initial_snap.has_collapsed_items(),
-            initial_snap.has_collapsed_attention(),
-            &ctrl.metrics,
-        );
+        let mut strip_layout = if platform.is_embedded_icon() {
+            crate::ui::layout::layout_embedded_icon(
+                platform.embedded_icon_size(),
+                initial_snap.has_collapsed_items(),
+                initial_snap.has_collapsed_attention(),
+            )
+        } else {
+            layout_strip(
+                &initial_snap.strip_items,
+                initial_snap.has_collapsed_items(),
+                initial_snap.has_collapsed_attention(),
+                &ctrl.metrics,
+            )
+        };
         let mut drawer_layout: Option<DrawerLayout> = None;
         let mut menu_layouts: Vec<MenuSurfaceLayout> = Vec::new();
 
@@ -800,12 +828,20 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
                 let snap = ctrl.build_snapshot();
 
                 if ctrl.dirty.strip {
-                    strip_layout = layout_strip(
-                        &snap.strip_items,
-                        snap.has_collapsed_items(),
-                        snap.has_collapsed_attention(),
-                        &ctrl.metrics,
-                    );
+                    strip_layout = if platform.is_embedded_icon() {
+                        crate::ui::layout::layout_embedded_icon(
+                            platform.embedded_icon_size(),
+                            snap.has_collapsed_items(),
+                            snap.has_collapsed_attention(),
+                        )
+                    } else {
+                        layout_strip(
+                            &snap.strip_items,
+                            snap.has_collapsed_items(),
+                            snap.has_collapsed_attention(),
+                            &ctrl.metrics,
+                        )
+                    };
                     let px = renderer.render_strip(&snap, &strip_layout, &ctrl.metrics);
                     // Transient X11 errors (BadWindow races with foreign icon windows, etc.)
                     // must never take the whole daemon down; log and keep serving.

@@ -545,7 +545,149 @@ impl XEmbedHost {
     }
 }
 
-fn find_argb_visual<C: Connection>(
+/// An `XEmbed` client icon window docked into an external tray owner (e.g. a bar's tray module).
+///
+/// This is how ordinary tray apps (such as `desk-buddy` or `copyq`) appear inside a bar without
+/// ever drawing their own window: they register `_XEMBED_INFO` and send one
+/// `SYSTEM_TRAY_REQUEST_DOCK` `ClientMessage` to the current `_NET_SYSTEM_TRAY_S<screen>` owner.
+#[derive(Debug, Clone, Copy)]
+pub struct TrayClient {
+    /// The icon window we own; the tray owner embeds it into its tray area.
+    pub window: Window,
+    /// Window of the tray owner that currently embeds us.
+    pub owner_window: Window,
+    selection_atom: Atom,
+    opcode_atom: Atom,
+    xembed_info_atom: Atom,
+}
+
+impl TrayClient {
+    /// Create an icon window and request docking into the current `_NET_SYSTEM_TRAY_S<screen>` owner.
+    ///
+    /// # Errors
+    /// Returns an error when no tray owner is running or on X11 request failure.
+    pub fn dock<C: Connection>(
+        conn: &C,
+        screen_num: usize,
+        root: Window,
+        argb: Option<(Visualid, u8, u32)>,
+    ) -> Result<Self> {
+        let atoms = TrayAtoms::intern(conn, screen_num)?;
+        let owner = conn
+            .get_selection_owner(atoms.tray_selection)?
+            .reply()?
+            .owner;
+        if owner == x11rb::NONE {
+            bail!("no system tray is running to dock into");
+        }
+
+        let win = conn.generate_id()?;
+        let (depth, visual, mut aux) = if let Some((vis, d, cmap)) = argb {
+            (
+                d,
+                vis,
+                CreateWindowAux::new()
+                    .background_pixel(0)
+                    .border_pixel(0)
+                    .colormap(cmap),
+            )
+        } else {
+            (
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                x11rb::COPY_FROM_PARENT,
+                CreateWindowAux::new(),
+            )
+        };
+        aux = aux.event_mask(
+            EventMask::EXPOSURE
+                | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::POINTER_MOTION
+                | EventMask::LEAVE_WINDOW
+                | EventMask::STRUCTURE_NOTIFY,
+        );
+        conn.create_window(
+            depth,
+            win,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            visual,
+            &aux,
+        )?;
+
+        // XEmbed clients advertise version + XEMBED_MAPPED before requesting the dock.
+        conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms.xembed_info,
+            AtomEnum::CARDINAL,
+            &[0, 1],
+        )?;
+
+        let msg = ClientMessageEvent::new(
+            32,
+            owner,
+            atoms.tray_opcode,
+            [0, SYSTEM_TRAY_REQUEST_DOCK, win, 0, 0],
+        );
+        conn.send_event(false, owner, EventMask::NO_EVENT, msg)?;
+        conn.flush()?;
+
+        Ok(Self {
+            window: win,
+            owner_window: owner,
+            selection_atom: atoms.tray_selection,
+            opcode_atom: atoms.tray_opcode,
+            xembed_info_atom: atoms.xembed_info,
+        })
+    }
+
+    /// Re-request docking with the current tray owner (called after the previous host died and
+    /// the X server reparented our icon back to the root window).
+    ///
+    /// # Errors
+    /// Returns an error when no tray owner is running or on X11 request failure.
+    pub fn redock<C: Connection>(&mut self, conn: &C) -> Result<()> {
+        let owner = conn
+            .get_selection_owner(self.selection_atom)?
+            .reply()?
+            .owner;
+        if owner == x11rb::NONE || owner == self.window {
+            bail!("no system tray owner is available to re-dock into");
+        }
+        let _ = conn.unmap_window(self.window);
+        let msg = ClientMessageEvent::new(
+            32,
+            owner,
+            self.opcode_atom,
+            [0, SYSTEM_TRAY_REQUEST_DOCK, self.window, 0, 0],
+        );
+        conn.send_event(false, owner, EventMask::NO_EVENT, msg)?;
+        // Refresh the XEMBED mapped flag in case the new host reads it on embed.
+        conn.change_property32(
+            PropMode::REPLACE,
+            self.window,
+            self.xembed_info_atom,
+            AtomEnum::CARDINAL,
+            &[0, 1],
+        )?;
+        self.owner_window = owner;
+        conn.flush()?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn xembed_info_atom(&self) -> Atom {
+        self.xembed_info_atom
+    }
+}
+
+pub(crate) fn find_argb_visual<C: Connection>(
     conn: &C,
     screen_num: usize,
 ) -> Result<Option<(Visualid, u8, u32)>> {

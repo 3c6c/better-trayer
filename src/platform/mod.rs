@@ -109,6 +109,24 @@ impl Platform {
         }
     }
 
+    /// `true` when running as an embedded single icon inside an external tray owner.
+    #[must_use]
+    pub fn is_embedded_icon(&self) -> bool {
+        match self {
+            Self::X11(p) => p.is_embedded_icon(),
+            Self::Wayland(_) => false,
+        }
+    }
+
+    /// Current pixel size of the embedded icon window (host mode returns the default).
+    #[must_use]
+    pub fn embedded_icon_size(&self) -> i32 {
+        match self {
+            Self::X11(p) => p.embedded_icon_size(),
+            Self::Wayland(_) => 24,
+        }
+    }
+
     #[must_use]
     pub fn work_area(&self) -> RectI32 {
         match self {

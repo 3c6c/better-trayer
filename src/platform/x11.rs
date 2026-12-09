@@ -18,7 +18,9 @@ use crate::config::{Align, BarConfig, BarMode, Edge};
 use crate::icons::RasterIcon;
 use crate::model::AppKey;
 use crate::platform::{PlatformEvent, SurfaceKind};
-use crate::protocol::xembed::{TraySelectionMode, XEmbedHost};
+use crate::protocol::xembed::{
+    TrayAtoms, TrayClient, TraySelectionMode, XEmbedHost, find_argb_visual,
+};
 use crate::ui::contract::{DrawerMode, LayoutMetrics, MouseButton, RectI32, ScrollAxis};
 use crate::ui::input::KeyInput;
 use crate::ui::layout::{DrawerLayout, MenuSurfaceLayout, StripLayout, anchor_drawer_to_toggle};
@@ -72,7 +74,12 @@ pub struct X11Platform {
     root: Window,
     depth: u8,
     atoms: WmAtoms,
-    xembed: XEmbedHost,
+    /// Tray host state; `None` when running in embedded single-icon client mode.
+    xembed: Option<XEmbedHost>,
+    /// Embedded client state; `Some` when docked into an external tray (e.g. Polybar's tray).
+    embedded: Option<TrayClient>,
+    /// Icon-window GC in embedded mode.
+    embedded_gc: Option<Gcontext>,
     strip_win: Window,
     strip_gc: Gcontext,
     strip_mapped: bool,
@@ -93,8 +100,141 @@ pub struct X11Platform {
 }
 
 impl X11Platform {
-    /// Connect to X11, claim `_NET_SYSTEM_TRAY_S<screen>`, create the Strip/Drawer windows, and
-    /// adopt already-running `XEmbed` tray windows (e.g. icons docked into a previous bar tray).
+    /// Check (on a short-lived connection) whether another client currently owns the system tray.
+    ///
+    /// # Errors
+    /// Returns an error if the X11 connection cannot be established.
+    pub fn tray_owned() -> Result<bool> {
+        let (conn, screen_num) =
+            RustConnection::connect(None).context("connecting to X11 display")?;
+        let atoms = TrayAtoms::intern(&conn, screen_num)?;
+        let owner = conn
+            .get_selection_owner(atoms.tray_selection)?
+            .reply()?
+            .owner;
+        Ok(owner != x11rb::NONE)
+    }
+
+    /// Connect to X11 in **embedded client mode**: dock a single toggle icon into the already
+    /// running tray owner (e.g. Polybar's tray module), exactly like any other tray app.
+    ///
+    /// No strip window is created, no tray selection is claimed, and `XEmbed` apps (`copyq`,
+    /// `ktts`, `nm-applet`, ...) stay in the bar's own tray untouched.
+    ///
+    /// # Errors
+    /// Returns an error if X11 connection or docking fails (e.g. no tray owner running).
+    pub fn connect_embedded(bar: &BarConfig) -> Result<Self> {
+        let (conn, screen_num) =
+            RustConnection::connect(None).context("connecting to X11 display")?;
+        let root = conn.setup().roots[screen_num].root;
+        let atoms = WmAtoms::intern(&conn)?;
+        let argb = find_argb_visual(&conn, screen_num)?;
+        let depth = argb.map_or(conn.setup().roots[screen_num].root_depth, |(_, d, _)| d);
+
+        let work_area = query_monitor_geometry(&conn, screen_num, &bar.monitor);
+        let _ = randr::select_input(&conn, root, randr::NotifyMask::SCREEN_CHANGE);
+
+        let client = TrayClient::dock(&conn, screen_num, root, argb)
+            .context("docking better-trayer icon into the running tray")?;
+        let icon_win = client.window;
+        let embedded_gc = create_gc(&conn, icon_win)?;
+
+        let drawer_win = create_surface_window(
+            &conn,
+            root,
+            argb,
+            true,
+            EventMask::EXPOSURE
+                | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::POINTER_MOTION
+                | EventMask::LEAVE_WINDOW
+                | EventMask::KEY_PRESS
+                | EventMask::FOCUS_CHANGE
+                | EventMask::SUBSTRUCTURE_NOTIFY,
+        )?;
+        let drawer_gc = create_gc(&conn, drawer_win)?;
+        configure_popup_window(&conn, drawer_win, atoms, atoms.window_type_popup_menu)?;
+
+        let tooltip_win = create_surface_window(&conn, root, argb, true, EventMask::EXPOSURE)?;
+        let tooltip_gc = create_gc(&conn, tooltip_win)?;
+        configure_popup_window(&conn, tooltip_win, atoms, atoms.window_type_tooltip)?;
+
+        let key_mapping = fetch_keyboard_mapping(&conn);
+        conn.flush()?;
+
+        let mut platform = Self {
+            conn,
+            screen_num,
+            root,
+            depth,
+            atoms,
+            xembed: None,
+            embedded: Some(client),
+            embedded_gc: Some(embedded_gc),
+            strip_win: x11rb::NONE,
+            strip_gc: 0,
+            strip_mapped: false,
+            strip_rect_global: RectI32::default(),
+            toggle_rect_global: RectI32::new(work_area.right() - 24, work_area.y, 24, 24),
+            drawer_win,
+            drawer_gc,
+            drawer_mapped: false,
+            drawer_rect_global: RectI32::default(),
+            tooltip_win,
+            tooltip_gc,
+            tooltip_mapped: false,
+            menu_windows: Vec::new(),
+            work_area,
+            monitor_name: bar.monitor.clone(),
+            key_mapping,
+            pending: Vec::new(),
+        };
+        platform.refresh_embedded_anchor();
+        Ok(platform)
+    }
+
+    /// Query the embedded icon window's current size (defaulting to 24 when unknown).
+    #[must_use]
+    pub fn embedded_icon_size(&self) -> i32 {
+        if let Some(tc) = &self.embedded
+            && let Ok(reply) = self.conn.get_geometry(tc.window)
+            && let Ok(geom) = reply.reply()
+            && geom.width > 0
+        {
+            return i32::from(geom.width).clamp(12, 96);
+        }
+        24
+    }
+
+    /// Re-read the embedded icon's global position so the drawer anchors to it.
+    fn refresh_embedded_anchor(&mut self) {
+        let Some(tc) = self.embedded else {
+            return;
+        };
+        let Ok(geom_reply) = self.conn.get_geometry(tc.window) else {
+            return;
+        };
+        let Ok(geom) = geom_reply.reply() else {
+            return;
+        };
+        let Ok(coords_reply) = self.conn.translate_coordinates(tc.window, self.root, 0, 0) else {
+            return;
+        };
+        let Ok(coords) = coords_reply.reply() else {
+            return;
+        };
+        self.toggle_rect_global = RectI32::new(
+            i32::from(coords.dst_x),
+            i32::from(coords.dst_y),
+            i32::from(geom.width),
+            i32::from(geom.height),
+        );
+    }
+
+    /// Connect to X11 in **host mode**: claim `_NET_SYSTEM_TRAY_S<screen>` (replacing any previous
+    /// owner when requested), create the Strip/Drawer windows, and adopt already-running `XEmbed`
+    /// tray windows (e.g. icons docked into a previous bar tray).
     ///
     /// # Errors
     /// Returns an error if X11 connection, tray selection acquisition, or window creation fails.
@@ -176,7 +316,9 @@ impl X11Platform {
             root,
             depth,
             atoms,
-            xembed,
+            xembed: Some(xembed),
+            embedded: None,
+            embedded_gc: None,
             strip_win,
             strip_gc,
             strip_mapped: false,
@@ -218,9 +360,14 @@ impl X11Platform {
     }
 
     #[must_use]
+    pub fn is_embedded_icon(&self) -> bool {
+        self.embedded.is_some()
+    }
+
+    #[must_use]
     pub fn snapshot_xembed_icon(&self, key: &AppKey) -> Option<RasterIcon> {
-        let win = self.xembed.window_for_key(key)?;
-        self.xembed.snapshot_icon_rgba(&self.conn, win)
+        let win = self.xembed.as_ref()?.window_for_key(key)?;
+        self.xembed.as_ref()?.snapshot_icon_rgba(&self.conn, win)
     }
 
     /// Park a specific `XEmbed` window offscreen without destroying it.
@@ -228,14 +375,21 @@ impl X11Platform {
     /// # Errors
     /// Returns an error on X11 connection failure.
     pub fn park_xembed(&mut self, key: &AppKey) -> Result<()> {
-        if let Some(win) = self.xembed.window_for_key(key) {
-            self.xembed.park_window(&self.conn, win)?;
+        let Some(host) = self.xembed.as_ref() else {
+            return Ok(());
+        };
+        if let Some(win) = host.window_for_key(key) {
+            host.park_window(&self.conn, win)?;
             self.conn.flush()?;
         }
         Ok(())
     }
 
     /// Present Surface 1 (Tray Strip), updating EWMH `WM_NORMAL_HINTS` and visible `XEmbed` slots.
+    ///
+    /// # Panics
+    /// Panics only if internally cached tray-host bookkeeping is poisoned (owned plain data,
+    /// so not reachable in practice).
     ///
     /// # Errors
     /// Returns an error on X11 request failure.
@@ -246,14 +400,39 @@ impl X11Platform {
         bar: &BarConfig,
     ) -> Result<()> {
         self.monitor_name.clone_from(&bar.monitor);
+
+        // Embedded client mode: paint the toggle icon straight into the tray-owner slot.
+        if let Some(tc) = self.embedded {
+            let Some(gc) = self.embedded_gc else {
+                return Ok(());
+            };
+            self.conn.configure_window(
+                tc.window,
+                &ConfigureWindowAux::new()
+                    .width(pixmap.width())
+                    .height(pixmap.height()),
+            )?;
+            self.refresh_embedded_anchor();
+            present_pixmap(&self.conn, tc.window, gc, self.depth, pixmap)?;
+            self.conn.flush()?;
+            return Ok(());
+        }
+
         if bar.mode == BarMode::Button {
             if self.strip_mapped {
                 self.conn.unmap_window(self.strip_win)?;
                 self.strip_mapped = false;
             }
             for slot in &layout.native_slots {
-                if let Some(win) = self.xembed.window_for_key(&slot.key) {
-                    self.xembed.park_window(&self.conn, win)?;
+                if let Some(win) = self
+                    .xembed
+                    .as_ref()
+                    .and_then(|h| h.window_for_key(&slot.key))
+                {
+                    self.xembed
+                        .as_ref()
+                        .expect("checked above")
+                        .park_window(&self.conn, win)?;
                 }
             }
             self.conn.flush()?;
@@ -310,15 +489,12 @@ impl X11Platform {
             pixmap,
         )?;
 
+        let Some(host) = self.xembed.as_ref() else {
+            return Ok(());
+        };
         for slot in &layout.native_slots {
-            if let Some(win) = self.xembed.window_for_key(&slot.key) {
-                self.xembed.reparent_to_slot(
-                    &self.conn,
-                    win,
-                    self.strip_win,
-                    slot.rect,
-                    slot.visible,
-                )?;
+            if let Some(win) = host.window_for_key(&slot.key) {
+                host.reparent_to_slot(&self.conn, win, self.strip_win, slot.rect, slot.visible)?;
             }
         }
         self.conn.flush()?;
@@ -335,12 +511,17 @@ impl X11Platform {
         layout: &DrawerLayout,
         metrics: &LayoutMetrics,
     ) -> Result<()> {
-        // Park any drawer XEmbed children marked invisible BEFORE painting Customize/AddCustom (`HANDOFF.md §0`).
+        // Park any drawer `XEmbed` children marked invisible BEFORE painting Customize/AddCustom
+        // (`HANDOFF.md §0`); embedded mode hosts no children.
+        let Some(host) = self.xembed.as_ref() else {
+            self.conn.flush()?;
+            return Ok(());
+        };
         for slot in &layout.native_slots {
             if !slot.visible
-                && let Some(win) = self.xembed.window_for_key(&slot.key)
+                && let Some(win) = host.window_for_key(&slot.key)
             {
-                self.xembed.park_window(&self.conn, win)?;
+                host.park_window(&self.conn, win)?;
             }
         }
 
@@ -385,10 +566,9 @@ impl X11Platform {
         // Restore visible drawer XEmbed slots only AFTER Grid geometry & paint are finalized.
         for slot in &layout.native_slots {
             if slot.visible
-                && let Some(win) = self.xembed.window_for_key(&slot.key)
+                && let Some(win) = host.window_for_key(&slot.key)
             {
-                self.xembed
-                    .reparent_to_slot(&self.conn, win, self.drawer_win, slot.rect, true)?;
+                host.reparent_to_slot(&self.conn, win, self.drawer_win, slot.rect, true)?;
             }
         }
         self.conn.flush()?;
@@ -399,6 +579,9 @@ impl X11Platform {
     ///
     /// # Errors
     /// Returns an error on X11 failure.
+    ///
+    /// # Panics
+    /// Panics if the tray-host state is poisoned (not possible for owned plain data).
     pub fn hide_drawer(&mut self) -> Result<()> {
         if self.drawer_mapped {
             let _ = self.conn.unmap_window(self.drawer_win);
@@ -420,7 +603,7 @@ impl X11Platform {
                 let _ = self.conn.destroy_window(win);
             }
         }
-        let argb = self.xembed.argb_visual();
+        let argb = find_argb_visual(&self.conn, self.screen_num).ok().flatten();
         while self.menu_windows.len() < surfaces.len() {
             let win = create_surface_window(
                 &self.conn,
@@ -530,7 +713,7 @@ impl X11Platform {
     pub fn drain_events(&mut self) -> Result<Vec<PlatformEvent>> {
         let mut out = std::mem::take(&mut self.pending);
         while let Some(ev) = self.conn.poll_for_event()? {
-            self.translate_event(&ev, &mut out)?;
+            self.translate_event(&ev, &mut out);
         }
         Ok(out)
     }
@@ -548,41 +731,66 @@ impl X11Platform {
             .map(SurfaceKind::Menu)
     }
 
+    /// Translate one X11 event into a platform-agnostic [`PlatformEvent`].
+    ///
+    /// # Panics
+    /// Panics if the internal tray-host state mutex-equivalent (refill of parking bookkeeping)
+    /// is poisoned; in practice all state is plain owned data and cannot be poisoned.
     #[expect(
         clippy::too_many_lines,
         reason = "single exhaustive X11 event translation match"
     )]
-    fn translate_event(&mut self, ev: &Event, out: &mut Vec<PlatformEvent>) -> Result<()> {
+    fn translate_event(&mut self, ev: &Event, out: &mut Vec<PlatformEvent>) {
         match ev {
             Event::ClientMessage(msg) => {
-                if let Some(client) = self.xembed.handle_client_message(&self.conn, msg)? {
+                if let Some(Ok(Some(client))) = self
+                    .xembed
+                    .as_mut()
+                    .map(|h| h.handle_client_message(&self.conn, msg))
+                {
                     out.push(PlatformEvent::XEmbedDocked(client));
                 }
             }
             Event::DestroyNotify(dn) => {
-                if let Some(removed) = self.xembed.handle_destroy(dn.window) {
+                if let Some(removed) = self
+                    .xembed
+                    .as_mut()
+                    .and_then(|h| h.handle_destroy(dn.window))
+                {
                     out.push(PlatformEvent::XEmbedDestroyed(removed.key));
                 }
             }
             Event::SelectionClear(sc) => {
-                if sc.selection == self.xembed.atoms().tray_selection {
+                let tray_selection = self.xembed.as_ref().map(|h| h.atoms().tray_selection);
+                if tray_selection == Some(sc.selection) {
                     // A racing client (e.g. a restarting bar's tray module) grabbed the selection.
                     // Try to take it straight back instead of exiting; only give up if it now
                     // genuinely belongs to someone else.
-                    match self.xembed.reacquire(&self.conn) {
-                        Ok(true) => {
-                            tracing::warn!("tray selection was taken and re-acquired");
-                            out.push(PlatformEvent::Expose(SurfaceKind::Strip));
-                        }
-                        Ok(false) => {
-                            tracing::warn!("tray selection now owned by another client");
-                            out.push(PlatformEvent::SelectionLost);
-                        }
-                        Err(err) => {
-                            tracing::error!(error = %err, "failed to re-acquire tray selection");
-                            out.push(PlatformEvent::SelectionLost);
-                        }
+                    if self
+                        .xembed
+                        .as_mut()
+                        .and_then(|h| h.reacquire(&self.conn).ok())
+                        == Some(true)
+                    {
+                        tracing::warn!("tray selection was taken and re-acquired");
+                        out.push(PlatformEvent::Expose(SurfaceKind::Strip));
+                    } else {
+                        tracing::warn!("tray selection now owned by another client");
+                        out.push(PlatformEvent::SelectionLost);
                     }
+                }
+            }
+            Event::ReparentNotify(re) => {
+                // Embedded mode: when the tray host dies the X server reparents our icon back to
+                // the root; re-dock into whichever tray owns the selection now.
+                if self
+                    .embedded
+                    .as_ref()
+                    .is_some_and(|tc| re.window == tc.window && re.parent == self.root)
+                    && let Some(tc) = self.embedded.as_mut()
+                    && let Err(err) = tc.redock(&self.conn)
+                {
+                    tracing::warn!(error = %err, "failed to re-dock into new tray owner");
                 }
             }
             Event::Error(err) => {
@@ -708,23 +916,36 @@ impl X11Platform {
             }
             _ => {}
         }
-        Ok(())
     }
 
-    /// Gracefully reparent all docked `XEmbed` icons back to root and destroy our windows.
+    /// Gracefully release tray resources and destroy our windows.
+    ///
+    /// Host mode reparents all docked `XEmbed` icons back to root; embedded mode destroys our
+    /// icon window (it is ours, unlike foreign app icons).
     ///
     /// # Errors
     /// Returns an error if flushing fails.
     pub fn shutdown(&mut self) -> Result<()> {
         let _ = self.hide_menus();
-        self.xembed.release_all_to_root(&self.conn)?;
+        if let Some(host) = self.xembed.as_mut() {
+            host.release_all_to_root(&self.conn)?;
+        }
+        if let Some(tc) = self.embedded.take()
+            && let Some(gc) = self.embedded_gc.take()
+        {
+            let _ = self.conn.free_gc(gc);
+            let _ = self.conn.destroy_window(tc.window);
+        }
         for (win, gc) in [
             (self.tooltip_win, self.tooltip_gc),
             (self.drawer_win, self.drawer_gc),
-            (self.strip_win, self.strip_gc),
         ] {
             let _ = self.conn.free_gc(gc);
             let _ = self.conn.destroy_window(win);
+        }
+        if self.xembed.is_some() {
+            let _ = self.conn.free_gc(self.strip_gc);
+            let _ = self.conn.destroy_window(self.strip_win);
         }
         self.conn.flush()?;
         Ok(())

@@ -1,7 +1,7 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use better_trayer::protocol::xembed::{TraySelectionMode, XEmbedHost};
+use better_trayer::protocol::xembed::{TrayClient, TraySelectionMode, XEmbedHost};
 use better_trayer::ui::contract::RectI32;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -236,6 +236,50 @@ fn put_image_chunks_survive_protocol_limit_on_xvfb() {
         assert_eq!(
             reply.data[(399 * 4)..(399 * 4 + 4)],
             [0xd0, 0xa7, 0x3e, 0xff]
+        );
+    });
+
+    let _ = xvfb.kill();
+    let _ = xvfb.wait();
+    if let Err(payload) = res {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[test]
+fn tray_client_docks_into_host_on_xvfb() {
+    let display = ":99";
+    let Ok(mut xvfb) = Command::new("Xvfb")
+        .args([display, "-screen", "0", "800x600x24"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        eprintln!("skipping Xvfb test: Xvfb not available");
+        return;
+    };
+    std::thread::sleep(Duration::from_millis(350));
+
+    let res = std::panic::catch_unwind(|| {
+        let (conn, screen_num) = RustConnection::connect(Some(display)).expect("connect Xvfb");
+        let root = conn.setup().roots[screen_num].root;
+        let mut host =
+            XEmbedHost::acquire(&conn, screen_num, TraySelectionMode::Strict).expect("acquire");
+        let argb = host.argb_visual();
+
+        // Dock like an ordinary tray app (desk-buddy / copyq style).
+        let client = TrayClient::dock(&conn, screen_num, root, argb).expect("dock into host");
+        let docked = host
+            .poll_dock_for_test(&conn, Duration::from_secs(2))
+            .expect("host processed the dock request");
+        assert_eq!(docked.window, client.window);
+
+        // The owner must have embedded our icon window into its parking surface.
+        let tree = conn.query_tree(client.window).unwrap().reply().unwrap();
+        assert_eq!(
+            tree.parent,
+            host.parking_window(),
+            "embedded icon must live inside the tray owner's window"
         );
     });
 
