@@ -512,16 +512,14 @@ impl X11Platform {
         metrics: &LayoutMetrics,
     ) -> Result<()> {
         // Park any drawer `XEmbed` children marked invisible BEFORE painting Customize/AddCustom
-        // (`HANDOFF.md §0`); embedded mode hosts no children.
-        let Some(host) = self.xembed.as_ref() else {
-            self.conn.flush()?;
-            return Ok(());
-        };
-        for slot in &layout.native_slots {
-            if !slot.visible
-                && let Some(win) = host.window_for_key(&slot.key)
-            {
-                host.park_window(&self.conn, win)?;
+        // (`HANDOFF.md §0`); embedded mode hosts no children and skips straight to painting.
+        if let Some(host) = self.xembed.as_ref() {
+            for slot in &layout.native_slots {
+                if !slot.visible
+                    && let Some(win) = host.window_for_key(&slot.key)
+                {
+                    host.park_window(&self.conn, win)?;
+                }
             }
         }
 
@@ -563,12 +561,14 @@ impl X11Platform {
             pixmap,
         )?;
 
-        // Restore visible drawer XEmbed slots only AFTER Grid geometry & paint are finalized.
-        for slot in &layout.native_slots {
-            if slot.visible
-                && let Some(win) = host.window_for_key(&slot.key)
-            {
-                host.reparent_to_slot(&self.conn, win, self.drawer_win, slot.rect, true)?;
+        // Restore visible drawer `XEmbed` slots only AFTER Grid geometry & paint are finalized.
+        if let Some(host) = self.xembed.as_ref() {
+            for slot in &layout.native_slots {
+                if slot.visible
+                    && let Some(win) = host.window_for_key(&slot.key)
+                {
+                    host.reparent_to_slot(&self.conn, win, self.drawer_win, slot.rect, true)?;
+                }
             }
         }
         self.conn.flush()?;
@@ -719,6 +719,10 @@ impl X11Platform {
     }
 
     fn surface_for_window(&self, win: Window) -> Option<SurfaceKind> {
+        if self.embedded.as_ref().is_some_and(|tc| win == tc.window) {
+            // Embedded mode: the whole icon window is the toggle (Surface 1).
+            return Some(SurfaceKind::Strip);
+        }
         if win == self.strip_win {
             return Some(SurfaceKind::Strip);
         }
@@ -817,6 +821,11 @@ impl X11Platform {
                 }
             }
             Event::ButtonPress(bp) => {
+                tracing::debug!(
+                    window = format_args!("0x{:x}", bp.event),
+                    detail = bp.detail,
+                    "X11 ButtonPress"
+                );
                 if let Some(surface) = self.surface_for_window(bp.event) {
                     match bp.detail {
                         1 => out.push(PlatformEvent::PointerButton {
