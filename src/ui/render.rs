@@ -38,6 +38,10 @@ impl Renderer {
     }
 
     /// Render Surface 1 (Tray Strip).
+    ///
+    /// The strip canvas stays fully transparent outside interactive cells so it never paints an
+    /// opaque block over the bar behind it (`HANDOFF.md §2`: no permanent outer border; hover/open
+    /// fills are the only backgrounds).
     #[must_use]
     pub fn render_strip(
         &mut self,
@@ -47,7 +51,6 @@ impl Renderer {
     ) -> Pixmap {
         let mut pixmap = new_pixmap(layout.window_size);
         let p = &snapshot.theme.palette;
-        pixmap.fill(to_skia_color(p.bg));
 
         // Toggle cell
         let toggle_hovered = snapshot.hovered == Some(HitTarget::DrawerToggle);
@@ -116,22 +119,29 @@ impl Renderer {
             };
             let target = HitTarget::AppCell(item.key.clone());
             let cell_bg = if snapshot.pressed.as_ref() == Some(&target) {
-                snapshot.theme.pressed()
+                Some(snapshot.theme.pressed())
             } else if snapshot.hovered.as_ref() == Some(&target) {
-                snapshot.theme.hover()
+                Some(snapshot.theme.hover())
             } else {
-                p.bg
+                None
             };
-            if cell_bg != p.bg {
+            if let Some(bg) = cell_bg {
                 fill_rounded_rect(
                     &mut pixmap,
                     cell.cell_rect,
                     LayoutMetrics::STRIP_CELL_RADIUS,
-                    cell_bg,
+                    bg,
                 );
             }
             if !matches!(item.icon, IconSource::XEmbedSlot) {
-                draw_item_icon(&mut pixmap, &item.icon, cell.icon_rect, 1.0, p.fg, cell_bg);
+                draw_item_icon(
+                    &mut pixmap,
+                    &item.icon,
+                    cell.icon_rect,
+                    1.0,
+                    p.fg,
+                    cell_bg.unwrap_or(p.bg),
+                );
             }
         }
 

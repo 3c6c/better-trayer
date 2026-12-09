@@ -58,6 +58,10 @@ visibility = "collapsed"
 
 ## Universal Bar Setup
 
+> **picom note:** all windows set proper `_NET_WM_WINDOW_TYPE` values (`DOCK` / `POPUP_MENU` / `TOOLTIP`) and an explicit `_NET_WM_WINDOW_OPACITY = 1.0`, so picom's `inactive-opacity` / fading rules never dim the strip or popups. The strip canvas is fully transparent outside its cells, so it will not paint over neighboring bar modules.
+>
+> **Live adoption:** apps only send their tray dock request once at startup, so `better-trayer` scans the running window tree for existing `XEmbed` tray icons on launch and adopts them (e.g. `ktts`, `copyq`, `nm-applet`, `desk-buddy` keep working without being restarted). If another client steals the tray selection (e.g. a restarting bar), `better-trayer` re-acquires it instead of exiting.
+
 ### Polybar (auto-resizing right spacer)
 Remove `tray` from `modules-right` and add:
 

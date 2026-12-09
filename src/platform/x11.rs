@@ -25,23 +25,21 @@ use crate::ui::layout::{DrawerLayout, MenuSurfaceLayout, StripLayout, anchor_dra
 use crate::ui::render::pixmap_to_bgra;
 
 #[derive(Debug, Clone, Copy)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "mirrors standard X11 ICCCM/EWMH WM_* atom names"
-)]
 struct WmAtoms {
-    wm_window_type: Atom,
-    wm_window_type_dock: Atom,
-    wm_window_type_popup_menu: Atom,
-    wm_state: Atom,
-    wm_state_sticky: Atom,
-    wm_state_skip_taskbar: Atom,
-    wm_state_skip_pager: Atom,
-    wm_state_above: Atom,
-    wm_strut_partial: Atom,
-    wm_class: Atom,
-    wm_normal_hints: Atom,
-    wm_size_hints: Atom,
+    window_type: Atom,
+    window_type_dock: Atom,
+    window_type_popup_menu: Atom,
+    window_type_tooltip: Atom,
+    window_opacity: Atom,
+    state: Atom,
+    state_sticky: Atom,
+    state_skip_taskbar: Atom,
+    state_skip_pager: Atom,
+    state_above: Atom,
+    strut_partial: Atom,
+    class: Atom,
+    normal_hints: Atom,
+    size_hints: Atom,
 }
 
 impl WmAtoms {
@@ -49,18 +47,20 @@ impl WmAtoms {
         let intern =
             |name: &[u8]| -> Result<Atom> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
         Ok(Self {
-            wm_window_type: intern(b"_NET_WM_WINDOW_TYPE")?,
-            wm_window_type_dock: intern(b"_NET_WM_WINDOW_TYPE_DOCK")?,
-            wm_window_type_popup_menu: intern(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
-            wm_state: intern(b"_NET_WM_STATE")?,
-            wm_state_sticky: intern(b"_NET_WM_STATE_STICKY")?,
-            wm_state_skip_taskbar: intern(b"_NET_WM_STATE_SKIP_TASKBAR")?,
-            wm_state_skip_pager: intern(b"_NET_WM_STATE_SKIP_PAGER")?,
-            wm_state_above: intern(b"_NET_WM_STATE_ABOVE")?,
-            wm_strut_partial: intern(b"_NET_WM_STRUT_PARTIAL")?,
-            wm_class: intern(b"WM_CLASS")?,
-            wm_normal_hints: intern(b"WM_NORMAL_HINTS")?,
-            wm_size_hints: intern(b"WM_SIZE_HINTS")?,
+            window_type: intern(b"_NET_WM_WINDOW_TYPE")?,
+            window_type_dock: intern(b"_NET_WM_WINDOW_TYPE_DOCK")?,
+            window_type_popup_menu: intern(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
+            window_type_tooltip: intern(b"_NET_WM_WINDOW_TYPE_TOOLTIP")?,
+            window_opacity: intern(b"_NET_WM_WINDOW_OPACITY")?,
+            state: intern(b"_NET_WM_STATE")?,
+            state_sticky: intern(b"_NET_WM_STATE_STICKY")?,
+            state_skip_taskbar: intern(b"_NET_WM_STATE_SKIP_TASKBAR")?,
+            state_skip_pager: intern(b"_NET_WM_STATE_SKIP_PAGER")?,
+            state_above: intern(b"_NET_WM_STATE_ABOVE")?,
+            strut_partial: intern(b"_NET_WM_STRUT_PARTIAL")?,
+            class: intern(b"WM_CLASS")?,
+            normal_hints: intern(b"WM_NORMAL_HINTS")?,
+            size_hints: intern(b"WM_SIZE_HINTS")?,
         })
     }
 }
@@ -89,10 +89,12 @@ pub struct X11Platform {
     work_area: RectI32,
     monitor_name: String,
     key_mapping: Option<(u8, u8, Vec<u32>)>,
+    pending: Vec<PlatformEvent>,
 }
 
 impl X11Platform {
-    /// Connect to X11, claim `_NET_SYSTEM_TRAY_S<screen>`, and create the Strip/Drawer windows.
+    /// Connect to X11, claim `_NET_SYSTEM_TRAY_S<screen>`, create the Strip/Drawer windows, and
+    /// adopt already-running `XEmbed` tray windows (e.g. icons docked into a previous bar tray).
     ///
     /// # Errors
     /// Returns an error if X11 connection, tray selection acquisition, or window creation fails.
@@ -101,7 +103,7 @@ impl X11Platform {
             RustConnection::connect(None).context("connecting to X11 display")?;
         let root = conn.setup().roots[screen_num].root;
         let atoms = WmAtoms::intern(&conn)?;
-        let xembed = XEmbedHost::acquire(&conn, screen_num, selection_mode)?;
+        let mut xembed = XEmbedHost::acquire(&conn, screen_num, selection_mode)?;
         let argb = xembed.argb_visual();
         let depth = argb.map_or(conn.setup().roots[screen_num].root_depth, |(_, d, _)| d);
 
@@ -126,6 +128,7 @@ impl X11Platform {
         )?;
         let strip_gc = create_gc(&conn, strip_win)?;
         configure_strip_ewmh(&conn, strip_win, atoms)?;
+        set_full_opacity(&conn, strip_win, atoms.window_opacity)?;
 
         // Drawer popup window (override-redirect so tiling WMs never tile it).
         let drawer_win = create_surface_window(
@@ -143,17 +146,26 @@ impl X11Platform {
                 | EventMask::SUBSTRUCTURE_NOTIFY,
         )?;
         let drawer_gc = create_gc(&conn, drawer_win)?;
-        conn.change_property32(
-            PropMode::REPLACE,
-            drawer_win,
-            atoms.wm_window_type,
-            AtomEnum::ATOM,
-            &[atoms.wm_window_type_popup_menu],
-        )?;
+        configure_popup_window(&conn, drawer_win, atoms, atoms.window_type_popup_menu)?;
 
         // Tooltip popup window.
         let tooltip_win = create_surface_window(&conn, root, argb, true, EventMask::EXPOSURE)?;
         let tooltip_gc = create_gc(&conn, tooltip_win)?;
+        configure_popup_window(&conn, tooltip_win, atoms, atoms.window_type_tooltip)?;
+
+        // Adopt already-docked XEmbed icons (apps only dock once, so they must be captured
+        // from the previous tray owner's window tree or they stay hidden inside the old bar).
+        let mut pending = Vec::new();
+        match xembed.adopt_existing_xembed_windows(&conn) {
+            Ok(adopted) => {
+                for client in adopted {
+                    pending.push(PlatformEvent::XEmbedDocked(client));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to scan for existing XEmbed tray windows");
+            }
+        }
 
         let key_mapping = fetch_keyboard_mapping(&conn);
         conn.flush()?;
@@ -186,6 +198,7 @@ impl X11Platform {
             work_area,
             monitor_name: bar.monitor.clone(),
             key_mapping,
+            pending,
         })
     }
 
@@ -422,6 +435,12 @@ impl X11Platform {
                     | EventMask::KEY_PRESS,
             )?;
             let gc = create_gc(&self.conn, win)?;
+            configure_popup_window(
+                &self.conn,
+                win,
+                self.atoms,
+                self.atoms.window_type_popup_menu,
+            )?;
             self.menu_windows.push((win, gc, RectI32::default()));
         }
 
@@ -509,7 +528,7 @@ impl X11Platform {
     /// # Errors
     /// Returns an error if the X11 connection breaks.
     pub fn drain_events(&mut self) -> Result<Vec<PlatformEvent>> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.pending);
         while let Some(ev) = self.conn.poll_for_event()? {
             self.translate_event(&ev, &mut out)?;
         }
@@ -547,8 +566,28 @@ impl X11Platform {
             }
             Event::SelectionClear(sc) => {
                 if sc.selection == self.xembed.atoms().tray_selection {
-                    out.push(PlatformEvent::SelectionLost);
+                    // A racing client (e.g. a restarting bar's tray module) grabbed the selection.
+                    // Try to take it straight back instead of exiting; only give up if it now
+                    // genuinely belongs to someone else.
+                    match self.xembed.reacquire(&self.conn) {
+                        Ok(true) => {
+                            tracing::warn!("tray selection was taken and re-acquired");
+                            out.push(PlatformEvent::Expose(SurfaceKind::Strip));
+                        }
+                        Ok(false) => {
+                            tracing::warn!("tray selection now owned by another client");
+                            out.push(PlatformEvent::SelectionLost);
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "failed to re-acquire tray selection");
+                            out.push(PlatformEvent::SelectionLost);
+                        }
+                    }
                 }
+            }
+            Event::Error(err) => {
+                // BadWindow races with docked/destroyed foreign icons are routine; log quietly.
+                tracing::debug!(error = ?err, "X11 protocol error");
             }
             Event::Expose(exp) if exp.count == 0 => {
                 if let Some(surface) = self.surface_for_window(exp.window) {
@@ -742,31 +781,61 @@ fn create_gc(conn: &RustConnection, drawable: Window) -> Result<Gcontext> {
     Ok(gc)
 }
 
+/// Tag a popup window with its EWMH type and force `_NET_WM_WINDOW_OPACITY` to 1.0 so compositors
+/// (picom `inactive-opacity` / fading rules) never dim `override_redirect` popups into unreadability.
+fn configure_popup_window(
+    conn: &RustConnection,
+    win: Window,
+    atoms: WmAtoms,
+    type_atom: Atom,
+) -> Result<()> {
+    conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        atoms.window_type,
+        AtomEnum::ATOM,
+        &[type_atom],
+    )?;
+    set_full_opacity(conn, win, atoms.window_opacity)
+}
+
+fn set_full_opacity(conn: &RustConnection, win: Window, opacity_atom: Atom) -> Result<()> {
+    // X11 fixed-point opacity: 0xFFFFFFFF == fully opaque.
+    conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        opacity_atom,
+        AtomEnum::CARDINAL,
+        &[0xFFFF_FFFF],
+    )?;
+    Ok(())
+}
+
 fn configure_strip_ewmh(conn: &RustConnection, win: Window, atoms: WmAtoms) -> Result<()> {
     conn.change_property8(
         PropMode::REPLACE,
         win,
-        atoms.wm_class,
+        atoms.class,
         AtomEnum::STRING,
         b"better-trayer\0BetterTrayer\0",
     )?;
     conn.change_property32(
         PropMode::REPLACE,
         win,
-        atoms.wm_window_type,
+        atoms.window_type,
         AtomEnum::ATOM,
-        &[atoms.wm_window_type_dock],
+        &[atoms.window_type_dock],
     )?;
     conn.change_property32(
         PropMode::REPLACE,
         win,
-        atoms.wm_state,
+        atoms.state,
         AtomEnum::ATOM,
         &[
-            atoms.wm_state_sticky,
-            atoms.wm_state_skip_taskbar,
-            atoms.wm_state_skip_pager,
-            atoms.wm_state_above,
+            atoms.state_sticky,
+            atoms.state_skip_taskbar,
+            atoms.state_skip_pager,
+            atoms.state_above,
         ],
     )?;
     Ok(())
@@ -788,8 +857,8 @@ fn update_wm_normal_hints(
     conn.change_property32(
         PropMode::REPLACE,
         win,
-        atoms.wm_normal_hints,
-        atoms.wm_size_hints,
+        atoms.normal_hints,
+        atoms.size_hints,
         &hints,
     )?;
     Ok(())
@@ -803,7 +872,7 @@ fn update_strut(
     rect: RectI32,
 ) -> Result<()> {
     if !bar.strut {
-        let _ = conn.delete_property(win, atoms.wm_strut_partial);
+        let _ = conn.delete_property(win, atoms.strut_partial);
         return Ok(());
     }
     let mut strut = [0u32; 12];
@@ -824,7 +893,7 @@ fn update_strut(
     conn.change_property32(
         PropMode::REPLACE,
         win,
-        atoms.wm_strut_partial,
+        atoms.strut_partial,
         AtomEnum::CARDINAL,
         &strut,
     )?;

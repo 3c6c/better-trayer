@@ -223,6 +223,110 @@ impl XEmbedHost {
         self.clients.get(&window)
     }
 
+    /// Adopt already-running `XEmbed` tray windows found under the root window tree.
+    ///
+    /// `XEmbed` clients only issue `SYSTEM_TRAY_REQUEST_DOCK` once at startup, so icons docked into a
+    /// previous tray owner (e.g. a bar's built-in tray module) never re-dock when we take over the
+    /// selection. This scans the tree (bounded depth) for any foreign window carrying the
+    /// `_XEMBED_INFO` property and docks it, which captures running apps like `ktts`, `copyq`,
+    /// `nm-applet`, and `desk-buddy` without restarting them.
+    ///
+    /// # Errors
+    /// Returns an error only if flushing the X11 connection fails.
+    pub fn adopt_existing_xembed_windows<C: Connection>(
+        &mut self,
+        conn: &C,
+    ) -> Result<Vec<DockedXEmbedClient>> {
+        const MAX_SCAN_WINDOWS: usize = 512;
+        const MAX_SCAN_DEPTH: usize = 5;
+
+        let mut adopted = Vec::new();
+        let mut frontier = vec![(self.root, 0usize)];
+        let mut scanned = 0usize;
+
+        while let Some((win, depth)) = frontier.pop() {
+            scanned += 1;
+            if scanned > MAX_SCAN_WINDOWS {
+                break;
+            }
+            if win == self.selection_window || win == self.parking_window {
+                continue;
+            }
+
+            let has_xembed_info = conn
+                .get_property(false, win, self.atoms.xembed_info, AtomEnum::ANY, 0, 2)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|reply| !reply.value.is_empty());
+
+            if has_xembed_info {
+                if !self.clients.contains_key(&win)
+                    && let Ok(client) = self.dock_window(conn, win)
+                {
+                    tracing::info!(window = format_args!("0x{win:x}"), key = %client.key, "adopted existing XEmbed tray window");
+                    adopted.push(client);
+                }
+                // Never descend into icon windows themselves.
+                continue;
+            }
+
+            if depth < MAX_SCAN_DEPTH
+                && let Ok(children) = conn
+                    .query_tree(win)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .map(|reply| reply.children)
+                    .ok_or_else(|| anyhow::anyhow!("query_tree"))
+            {
+                for child in children {
+                    frontier.push((child, depth + 1));
+                }
+            }
+        }
+
+        if !adopted.is_empty() {
+            conn.flush()?;
+        }
+        Ok(adopted)
+    }
+
+    /// Re-claim `_NET_SYSTEM_TRAY_S<screen>` after a `SelectionClear` race (e.g. a bar restart).
+    ///
+    /// Returns `true` when ownership is (again) ours; `false` means another client currently holds it.
+    ///
+    /// # Errors
+    /// Returns an error on X11 request failure.
+    pub fn reacquire<C: Connection>(&mut self, conn: &C) -> Result<bool> {
+        conn.set_selection_owner(
+            self.selection_window,
+            self.atoms.tray_selection,
+            x11rb::CURRENT_TIME,
+        )?;
+        let owner = conn
+            .get_selection_owner(self.atoms.tray_selection)?
+            .reply()?
+            .owner;
+        if owner != self.selection_window {
+            return Ok(false);
+        }
+        // Re-announce ownership so listening clients re-dock.
+        let manager_msg = ClientMessageEvent::new(
+            32,
+            self.root,
+            self.atoms.manager,
+            [
+                x11rb::CURRENT_TIME,
+                self.atoms.tray_selection,
+                self.selection_window,
+                0,
+                0,
+            ],
+        );
+        conn.send_event(false, self.root, EventMask::STRUCTURE_NOTIFY, manager_msg)?;
+        conn.flush()?;
+        Ok(true)
+    }
+
     /// Handle a `ClientMessage` if it is a `SYSTEM_TRAY_REQUEST_DOCK`.
     ///
     /// # Errors

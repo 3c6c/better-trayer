@@ -807,7 +807,11 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
                         &ctrl.metrics,
                     );
                     let px = renderer.render_strip(&snap, &strip_layout, &ctrl.metrics);
-                    platform.present_strip(&px, &strip_layout, &ctrl.config.bar)?;
+                    // Transient X11 errors (BadWindow races with foreign icon windows, etc.)
+                    // must never take the whole daemon down; log and keep serving.
+                    if let Err(err) = platform.present_strip(&px, &strip_layout, &ctrl.config.bar) {
+                        tracing::warn!(error = %err, "failed to present strip surface");
+                    }
                     let _ = status_tx.send(ctrl.status_snapshot(strip_layout.window_size.0));
                     ctrl.dirty.strip = false;
                 }
@@ -823,7 +827,9 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
                         ctrl.scroll_y = dl.clamped_scroll_y;
                         ctrl.grid_scroll_row = dl.grid_scroll_row;
                         let px = renderer.render_drawer(&snap, &dl, &ctrl.metrics);
-                        platform.present_drawer(&px, &dl, &ctrl.metrics)?;
+                        if let Err(err) = platform.present_drawer(&px, &dl, &ctrl.metrics) {
+                            tracing::warn!(error = %err, "failed to present drawer surface");
+                        }
                         drawer_layout = Some(dl);
                     } else {
                         for item in ctrl.state.collapsed_items() {
@@ -831,7 +837,9 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
                                 let _ = platform.park_xembed(&item.key);
                             }
                         }
-                        platform.hide_drawer()?;
+                        if let Err(err) = platform.hide_drawer() {
+                            tracing::warn!(error = %err, "failed to hide drawer surface");
+                        }
                         drawer_layout = None;
                         tooltip_deadline = None;
                     }
@@ -859,10 +867,12 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
                                 )
                             })
                             .collect();
-                        platform.present_menus(&menu_pixmaps)?;
+                        if let Err(err) = platform.present_menus(&menu_pixmaps) {
+                            tracing::warn!(error = %err, "failed to present menu surface");
+                        }
                         menu_layouts = layouts;
-                    } else {
-                        platform.hide_menus()?;
+                    } else if let Err(err) = platform.hide_menus() {
+                        tracing::warn!(error = %err, "failed to hide menu surfaces");
                         menu_layouts.clear();
                     }
                     ctrl.dirty.menu = false;
@@ -936,32 +946,48 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
                         }
                     }
                 }
-                Ok(mut guard) = display_fd.readable() => {
-                    guard.clear_ready();
-                    let events = platform.drain_events()?;
-                    let mut selection_lost = false;
-                    for ev in events {
-                        let effect = handle_platform_event(
-                            &mut ctrl,
-                            ev,
-                            &strip_layout,
-                            drawer_layout.as_ref(),
-                            &menu_layouts,
-                            &mut tooltip_deadline,
-                            &mut platform,
-                            &mut selection_lost,
-                        );
-                        dispatch_effect(
-                            effect,
-                            &mut ctrl,
-                            &mut platform,
-                            sni_service.as_ref(),
-                            &launch_timeout_tx,
-                        ).await;
-                    }
-                    if selection_lost {
-                        tracing::warn!("lost _NET_SYSTEM_TRAY selection; releasing windows cleanly");
-                        break;
+                res = display_fd.readable() => {
+                    match res {
+                        Ok(mut guard) => {
+                            guard.clear_ready();
+                            // A single failed poll/present cycle must not kill the daemon.
+                            match platform.drain_events() {
+                                Ok(events) => {
+                                    let mut selection_lost = false;
+                                    for ev in events {
+                                        let effect = handle_platform_event(
+                                            &mut ctrl,
+                                            ev,
+                                            &strip_layout,
+                                            drawer_layout.as_ref(),
+                                            &menu_layouts,
+                                            &mut tooltip_deadline,
+                                            &mut platform,
+                                            &mut selection_lost,
+                                        );
+                                        dispatch_effect(
+                                            effect,
+                                            &mut ctrl,
+                                            &mut platform,
+                                            sni_service.as_ref(),
+                                            &launch_timeout_tx,
+                                        ).await;
+                                    }
+                                    if selection_lost {
+                                        tracing::warn!("lost _NET_SYSTEM_TRAY selection; releasing windows cleanly");
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "failed to drain display events");
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "display socket readiness failed; shutting down");
+                            break;
+                        }
                     }
                 }
             }

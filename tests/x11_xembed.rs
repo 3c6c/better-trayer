@@ -8,8 +8,13 @@ use x11rb::protocol::xproto::{
     ClientMessageData, ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperExt;
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single end-to-end Xvfb scenario: dock, reparent, teardown, adopt"
+)]
 fn xembed_docks_reparents_and_releases_cleanly_on_xvfb() {
     let display = ":97";
     let Ok(mut xvfb) = Command::new("Xvfb")
@@ -50,6 +55,23 @@ fn xembed_docks_reparents_and_releases_cleanly_on_xvfb() {
             )
             .unwrap();
 
+        // Real XEmbed clients advertise themselves with an `_XEMBED_INFO` property.
+        let xembed_info_atom = client_conn
+            .intern_atom(false, b"_XEMBED_INFO")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        client_conn
+            .change_property32(
+                x11rb::protocol::xproto::PropMode::REPLACE,
+                icon_win,
+                xembed_info_atom,
+                x11rb::protocol::xproto::AtomEnum::CARDINAL,
+                &[0, 1], // version 0, XEMBED_MAPPED
+            )
+            .unwrap();
+
         let opcode_atom = client_conn
             .intern_atom(false, b"_NET_SYSTEM_TRAY_OPCODE")
             .unwrap()
@@ -86,11 +108,27 @@ fn xembed_docks_reparents_and_releases_cleanly_on_xvfb() {
         .unwrap();
         host.park_window(&conn, icon_win).unwrap();
 
+        // A second tray host must adopt the already-docked icon from the tree
+        // (XEmbed clients only ever send SYSTEM_TRAY_REQUEST_DOCK once).
         host.release_all_to_root(&conn).expect("release to root");
         let tree = client_conn.query_tree(icon_win).unwrap().reply().unwrap();
         assert_eq!(
             tree.parent, root,
             "client icon must survive teardown reparented to root"
+        );
+
+        let mut replacement =
+            XEmbedHost::acquire(&conn, screen_num, TraySelectionMode::Strict).unwrap();
+        let adopted = replacement
+            .adopt_existing_xembed_windows(&conn)
+            .expect("adoption scan");
+        assert_eq!(adopted.len(), 1, "the surviving icon must be adopted");
+        assert_eq!(adopted[0].window, icon_win);
+        let tree_after = client_conn.query_tree(icon_win).unwrap().reply().unwrap();
+        assert_eq!(
+            tree_after.parent,
+            replacement.parking_window(),
+            "adopted icon must be parked inside the new host"
         );
     });
 
