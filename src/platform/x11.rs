@@ -900,7 +900,17 @@ fn update_strut(
     Ok(())
 }
 
-fn present_pixmap(
+/// Maximum image bytes per `PutImage` request. The X11 protocol caps any single request at
+/// 262,140 bytes (65535 * 4 minus header), so large surfaces (Customize is 360x420 = ~605 KB)
+/// must be split into row bands or the paint silently fails and the window stays transparent.
+const MAX_PUT_IMAGE_BYTES: usize = 240 * 1024;
+
+/// Present a CPU-rendered pixmap onto `win` via `PutImage`, splitting into row bands that each
+/// stay under the X11 maximum request size.
+///
+/// # Errors
+/// Returns an error on X11 request failure.
+pub fn present_pixmap(
     conn: &RustConnection,
     win: Window,
     gc: Gcontext,
@@ -908,9 +918,32 @@ fn present_pixmap(
     pixmap: &Pixmap,
 ) -> Result<()> {
     let bgra = pixmap_to_bgra(pixmap);
-    let w = u16::try_from(pixmap.width()).unwrap_or(1);
-    let h = u16::try_from(pixmap.height()).unwrap_or(1);
-    conn.put_image(ImageFormat::Z_PIXMAP, win, gc, w, h, 0, 0, 0, depth, &bgra)?;
+    let width = u16::try_from(pixmap.width()).unwrap_or(1);
+    let height = u16::try_from(pixmap.height()).unwrap_or(1);
+    let stride = pixmap.width() as usize * 4;
+    if stride == 0 {
+        return Ok(());
+    }
+    let rows_per_chunk = (MAX_PUT_IMAGE_BYTES / stride).clamp(1, u16::MAX as usize) as u16;
+    let mut y: u16 = 0;
+    while y < height {
+        let rows = rows_per_chunk.min(height - y);
+        let start = y as usize * stride;
+        let end = start + rows as usize * stride;
+        conn.put_image(
+            ImageFormat::Z_PIXMAP,
+            win,
+            gc,
+            width,
+            rows,
+            0,
+            i16::try_from(y).unwrap_or(i16::MAX),
+            0,
+            depth,
+            &bgra[start..end],
+        )?;
+        y += rows;
+    }
     Ok(())
 }
 

@@ -138,3 +138,110 @@ fn xembed_docks_reparents_and_releases_cleanly_on_xvfb() {
         std::panic::resume_unwind(payload);
     }
 }
+
+#[test]
+fn put_image_chunks_survive_protocol_limit_on_xvfb() {
+    let display = ":98";
+    let Ok(mut xvfb) = Command::new("Xvfb")
+        .args([display, "-screen", "0", "1280x1024x24"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        eprintln!("skipping Xvfb test: Xvfb not available");
+        return;
+    };
+    std::thread::sleep(Duration::from_millis(350));
+
+    let res = std::panic::catch_unwind(|| {
+        use better_trayer::platform::x11::present_pixmap;
+        use x11rb::protocol::xproto::CreateGCAux;
+
+        let (conn, screen_num) = RustConnection::connect(Some(display)).expect("connect Xvfb");
+        let root = conn.setup().roots[screen_num].root;
+
+        // A 400x500 surface is ~800 KB of 32bpp data: far above the 262 KB X11 request cap.
+        let mut pixmap = tiny_skia::Pixmap::new(400, 500).expect("pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(0x10, 0x10, 0x14, 0xFF));
+        let marker_paint = tiny_skia::Paint {
+            shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(
+                0x3e, 0xa7, 0xd0, 0xff,
+            )),
+            ..tiny_skia::Paint::default()
+        };
+        for y in 496u16..500 {
+            for x in 0..400u32 {
+                pixmap.fill_rect(
+                    tiny_skia::Rect::from_xywh(
+                        f32::from(u16::try_from(x).unwrap()),
+                        f32::from(y),
+                        1.0,
+                        1.0,
+                    )
+                    .unwrap(),
+                    &marker_paint,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+            }
+        }
+
+        let win = conn.generate_id().unwrap();
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            win,
+            root,
+            0,
+            0,
+            400,
+            500,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        let gc = conn.generate_id().unwrap();
+        conn.create_gc(gc, win, &CreateGCAux::new()).unwrap();
+        // GetImage requires a mapped window; requests are processed in order by the server.
+        conn.map_window(win).unwrap();
+
+        present_pixmap(
+            &conn,
+            win,
+            gc,
+            conn.setup().roots[screen_num].root_depth,
+            &pixmap,
+        )
+        .expect("chunked put_image");
+        conn.flush().unwrap();
+
+        // Read back the final row band; content proves every chunk reached the server.
+        let reply = conn
+            .get_image(
+                x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
+                win,
+                0,
+                496,
+                400,
+                4,
+                u32::MAX,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(reply.data.len(), 400 * 4 * 4);
+        // Marker #3ea7d0 opaque arrives byte-for-byte as sent (little-endian B,G,R,A on Xvfb).
+        assert_eq!(reply.data[0..4], [0xd0, 0xa7, 0x3e, 0xff]);
+        assert_eq!(
+            reply.data[(399 * 4)..(399 * 4 + 4)],
+            [0xd0, 0xa7, 0x3e, 0xff]
+        );
+    });
+
+    let _ = xvfb.kill();
+    let _ = xvfb.wait();
+    if let Err(payload) = res {
+        std::panic::resume_unwind(payload);
+    }
+}
