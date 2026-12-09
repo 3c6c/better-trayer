@@ -1188,6 +1188,7 @@ fn handle_platform_event(
                 }
                 SurfaceKind::Drawer => ctrl.dirty.drawer = ctrl.drawer_open,
                 SurfaceKind::Menu(_) => ctrl.dirty.menu = ctrl.active_menu.is_some(),
+                SurfaceKind::Root => {}
             }
             ActionEffect::None
         }
@@ -1211,6 +1212,7 @@ fn handle_platform_event(
                     SurfaceKind::Strip => ctrl.dirty.strip = true,
                     SurfaceKind::Drawer => ctrl.dirty.drawer = ctrl.drawer_open,
                     SurfaceKind::Menu(_) => ctrl.dirty.menu = ctrl.active_menu.is_some(),
+                    SurfaceKind::Root => {}
                 }
             }
             ActionEffect::None
@@ -1237,6 +1239,7 @@ fn handle_platform_event(
                     SurfaceKind::Strip => ctrl.dirty.strip = true,
                     SurfaceKind::Drawer => ctrl.dirty.drawer = ctrl.drawer_open,
                     SurfaceKind::Menu(_) => ctrl.dirty.menu = ctrl.active_menu.is_some(),
+                    SurfaceKind::Root => {}
                 }
             }
             ActionEffect::None
@@ -1253,6 +1256,11 @@ fn handle_platform_event(
             tracing::debug!(?surface, x, y, ?button, pressed, "pointer button event");
             let regions = regions_for_surface(surface, strip_layout, drawer_layout, menu_layouts);
             if pressed {
+                if surface == SurfaceKind::Root && ctrl.active_menu.is_some() {
+                    // Click outside an open context menu dismisses it (HANDOFF.md §6).
+                    ctrl.apply_action(UiAction::CloseMenu);
+                    return ActionEffect::None;
+                }
                 let target = hit_test(regions, x, y).cloned();
                 tracing::debug!(target = ?target, "pointer press hit target");
                 if let Some(t) = &target {
@@ -1272,6 +1280,7 @@ fn handle_platform_event(
                     SurfaceKind::Strip => ctrl.dirty.strip = true,
                     SurfaceKind::Drawer => ctrl.dirty.drawer = ctrl.drawer_open,
                     SurfaceKind::Menu(_) => ctrl.dirty.menu = ctrl.active_menu.is_some(),
+                    SurfaceKind::Root => {}
                 }
                 ActionEffect::None
             } else {
@@ -1293,6 +1302,7 @@ fn handle_platform_event(
                     SurfaceKind::Strip => ctrl.dirty.strip = true,
                     SurfaceKind::Drawer => ctrl.dirty.drawer = ctrl.drawer_open,
                     SurfaceKind::Menu(_) => ctrl.dirty.menu = ctrl.active_menu.is_some(),
+                    SurfaceKind::Root => {}
                 }
                 if let Some(act) = action {
                     ctrl.apply_action(act)
@@ -1347,6 +1357,8 @@ fn regions_for_surface<'a>(
         SurfaceKind::Strip => &strip.hit_regions,
         SurfaceKind::Drawer => drawer.map_or(&[], |d| d.hit_regions.as_slice()),
         SurfaceKind::Menu(idx) => menus.get(idx).map_or(&[], |m| m.hit_regions.as_slice()),
+        // Root clicks are dismissal markers with no hit regions.
+        SurfaceKind::Root => &[],
     }
 }
 

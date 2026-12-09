@@ -10,7 +10,8 @@ use x11rb::protocol::Event;
 use x11rb::protocol::randr::{self, ConnectionExt as RandrExt};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask,
-    Gcontext, ImageFormat, InputFocus, PropMode, StackMode, Window, WindowClass,
+    Gcontext, GrabMode, GrabStatus, ImageFormat, InputFocus, PropMode, StackMode, Window,
+    WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
@@ -69,6 +70,22 @@ impl WmAtoms {
     }
 }
 
+/// Mapped flags for our windows plus pointer-grab state while menus are open.
+#[derive(Debug, Default)]
+struct SurfacedState {
+    mapped: MappedWindows,
+    /// Pointer grabbed while a context menu is open (outside click = dismissal).
+    pointer_grabbed: bool,
+}
+
+/// Mapped flags for our popup/dock windows.
+#[derive(Debug, Default)]
+struct MappedWindows {
+    strip: bool,
+    drawer: bool,
+    tooltip: bool,
+}
+
 /// Active X11 display backend owning the tray selection, strip dock, and popup windows.
 pub struct X11Platform {
     conn: RustConnection,
@@ -78,7 +95,7 @@ pub struct X11Platform {
     atoms: WmAtoms,
     /// Tray host state; `None` when running in embedded single-icon client mode.
     xembed: Option<XEmbedHost>,
-    /// Embedded client state; `Some` when docked into an external tray (e.g. Polybar's tray).
+    /// Embedded client state; `Some` when docked into an external tray (e.g. `Polybar`'s tray).
     embedded: Option<TrayClient>,
     /// Live `XEmbed` icons currently hosted by the external tray (embedded mode remote entries).
     external: HashMap<AppKey, Window>,
@@ -88,17 +105,16 @@ pub struct X11Platform {
     embedded_gc: Option<Gcontext>,
     strip_win: Window,
     strip_gc: Gcontext,
-    strip_mapped: bool,
     strip_rect_global: RectI32,
     toggle_rect_global: RectI32,
     drawer_win: Window,
     drawer_gc: Gcontext,
-    drawer_mapped: bool,
     drawer_rect_global: RectI32,
     tooltip_win: Window,
     tooltip_gc: Gcontext,
-    tooltip_mapped: bool,
     menu_windows: Vec<(Window, Gcontext, RectI32)>,
+    /// Per-surface mapped flags and pointer-grab state.
+    surfaced: SurfacedState,
     work_area: RectI32,
     monitor_name: String,
     key_mapping: Option<(u8, u8, Vec<u32>)>,
@@ -180,19 +196,17 @@ impl X11Platform {
             embedded: Some(client),
             external: HashMap::new(),
             tray_atoms,
+            surfaced: SurfacedState::default(),
             embedded_gc: Some(embedded_gc),
             strip_win: x11rb::NONE,
             strip_gc: 0,
-            strip_mapped: false,
             strip_rect_global: RectI32::default(),
             toggle_rect_global: RectI32::new(work_area.right() - 24, work_area.y, 24, 24),
             drawer_win,
             drawer_gc,
-            drawer_mapped: false,
             drawer_rect_global: RectI32::default(),
             tooltip_win,
             tooltip_gc,
-            tooltip_mapped: false,
             menu_windows: Vec::new(),
             work_area,
             monitor_name: bar.monitor.clone(),
@@ -332,7 +346,7 @@ impl X11Platform {
             embedded_gc: None,
             strip_win,
             strip_gc,
-            strip_mapped: false,
+            surfaced: SurfacedState::default(),
             strip_rect_global: RectI32::new(
                 work_area.right() - 28,
                 work_area.y,
@@ -342,11 +356,9 @@ impl X11Platform {
             toggle_rect_global: RectI32::new(work_area.right() - 26, work_area.y + 1, 24, 24),
             drawer_win,
             drawer_gc,
-            drawer_mapped: false,
             drawer_rect_global: RectI32::default(),
             tooltip_win,
             tooltip_gc,
-            tooltip_mapped: false,
             menu_windows: Vec::new(),
             work_area,
             monitor_name: bar.monitor.clone(),
@@ -582,9 +594,9 @@ impl X11Platform {
         }
 
         if bar.mode == BarMode::Button {
-            if self.strip_mapped {
+            if self.surfaced.mapped.strip {
                 self.conn.unmap_window(self.strip_win)?;
-                self.strip_mapped = false;
+                self.surfaced.mapped.strip = false;
             }
             for slot in &layout.native_slots {
                 if let Some(win) = self
@@ -639,9 +651,9 @@ impl X11Platform {
             self.strip_rect_global,
         )?;
 
-        if !self.strip_mapped {
+        if !self.surfaced.mapped.strip {
             self.conn.map_window(self.strip_win)?;
-            self.strip_mapped = true;
+            self.surfaced.mapped.strip = true;
         }
 
         present_pixmap(
@@ -704,9 +716,9 @@ impl X11Platform {
                 .height(layout.window_size.1)
                 .stack_mode(StackMode::ABOVE),
         )?;
-        if !self.drawer_mapped {
+        if !self.surfaced.mapped.drawer {
             self.conn.map_window(self.drawer_win)?;
-            self.drawer_mapped = true;
+            self.surfaced.mapped.drawer = true;
         }
         if matches!(layout.mode, DrawerMode::Customize | DrawerMode::AddCustom) {
             let _ = self.conn.set_input_focus(
@@ -746,9 +758,9 @@ impl X11Platform {
     /// # Panics
     /// Panics if the tray-host state is poisoned (not possible for owned plain data).
     pub fn hide_drawer(&mut self) -> Result<()> {
-        if self.drawer_mapped {
+        if self.surfaced.mapped.drawer {
             let _ = self.conn.unmap_window(self.drawer_win);
-            self.drawer_mapped = false;
+            self.surfaced.mapped.drawer = false;
         }
         self.hide_tooltip()?;
         self.conn.flush()?;
@@ -760,6 +772,32 @@ impl X11Platform {
     /// # Errors
     /// Returns an error on X11 failure.
     pub fn present_menus(&mut self, surfaces: &[(Pixmap, MenuSurfaceLayout)]) -> Result<()> {
+        if !surfaces.is_empty() && !self.surfaced.pointer_grabbed {
+            // Grab the pointer with owner_events while a menu is open: clicks over our own
+            // windows deliver normally, clicks anywhere else come back to us as dismissal
+            // markers (standard menu behavior, HANDOFF.md §6). The X server releases the grab
+            // automatically if this client disconnects, so input can never stay frozen.
+            let grab = self
+                .conn
+                .grab_pointer(
+                    true,
+                    self.root,
+                    EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                    x11rb::NONE,
+                    x11rb::NONE,
+                    x11rb::CURRENT_TIME,
+                )
+                .ok()
+                .and_then(|cookie| cookie.reply().ok());
+            match grab.map(|reply| reply.status) {
+                Some(GrabStatus::SUCCESS) => self.surfaced.pointer_grabbed = true,
+                _ => {
+                    tracing::warn!("failed to grab pointer for menu dismissal");
+                }
+            }
+        }
         while self.menu_windows.len() > surfaces.len() {
             if let Some((win, gc, _)) = self.menu_windows.pop() {
                 let _ = self.conn.free_gc(gc);
@@ -823,6 +861,10 @@ impl X11Platform {
             let _ = self.conn.free_gc(gc);
             let _ = self.conn.destroy_window(win);
         }
+        if self.surfaced.pointer_grabbed {
+            self.conn.ungrab_pointer(x11rb::CURRENT_TIME)?;
+            self.surfaced.pointer_grabbed = false;
+        }
         self.conn.flush()?;
         Ok(())
     }
@@ -841,9 +883,9 @@ impl X11Platform {
                 .height(pixmap.height())
                 .stack_mode(StackMode::ABOVE),
         )?;
-        if !self.tooltip_mapped {
+        if !self.surfaced.mapped.tooltip {
             self.conn.map_window(self.tooltip_win)?;
-            self.tooltip_mapped = true;
+            self.surfaced.mapped.tooltip = true;
         }
         present_pixmap(
             &self.conn,
@@ -861,9 +903,9 @@ impl X11Platform {
     /// # Errors
     /// Returns an error on X11 failure.
     pub fn hide_tooltip(&mut self) -> Result<()> {
-        if self.tooltip_mapped {
+        if self.surfaced.mapped.tooltip {
             let _ = self.conn.unmap_window(self.tooltip_win);
-            self.tooltip_mapped = false;
+            self.surfaced.mapped.tooltip = false;
             self.conn.flush()?;
         }
         Ok(())

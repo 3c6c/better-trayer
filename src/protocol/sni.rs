@@ -490,8 +490,21 @@ async fn fetch_sni_item(conn: &Connection, service_key: &str) -> Result<SniItemD
     let pid = resolve_dbus_pid(conn, bus_name).await;
     let (exe_name, command) = pid.map_or((None, Vec::new()), read_proc_exe_and_cmdline);
 
-    let key = AppKey::try_new(&raw_id)
-        .or_else(|| exe_name.as_deref().and_then(AppKey::try_new))
+    // Identity order: the executable basename when it is a prefix of the SNI Id (stable and
+    // matches config rules, e.g. Discord's Id "discord_status_icon_1" -> "discord"), then the
+    // Id itself (needed for interpreted apps like blueman whose exe is "python3"), then the
+    // executable, then the bus name.
+    let id_key = AppKey::try_new(&raw_id);
+    let exe_key = exe_name.as_deref().and_then(AppKey::try_new);
+    let key = exe_key
+        .clone()
+        .filter(|exe| {
+            id_key
+                .as_ref()
+                .is_some_and(|id| id.as_str().starts_with(exe.as_str()))
+        })
+        .or(id_key)
+        .or(exe_key)
         .or_else(|| AppKey::try_new(bus_name))
         .unwrap_or_else(|| AppKey::try_new("sni-item").expect("static key valid"));
 

@@ -174,12 +174,17 @@ impl TrayState {
         } else {
             RunState::Active
         };
+        // A pinned entry keeps the user-facing name it was given in Customize.
+        let name = match existing {
+            Some(prev) if prev.pinned && !prev.name.trim().is_empty() => prev.name.clone(),
+            _ => input.name.clone(),
+        };
 
         self.items.insert(
             input.key.clone(),
             TrayItem {
                 key: input.key,
-                name: input.name,
+                name,
                 tooltip: input.tooltip,
                 visibility,
                 run_state,

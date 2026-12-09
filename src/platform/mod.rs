@@ -44,6 +44,8 @@ pub enum SurfaceKind {
     Strip,
     Drawer,
     Menu(usize),
+    /// The root window, monitored only while a context menu is open (outside click).
+    Root,
 }
 
 /// Unified platform events consumed by the daemon event loop.
