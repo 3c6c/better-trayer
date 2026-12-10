@@ -1001,6 +1001,10 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
                 tracing::warn!("lost _NET_SYSTEM_TRAY selection; releasing windows cleanly");
                 break;
             }
+            // Events drained above may have changed state: render now, not on the next wakeup.
+            if ctrl.dirty.strip || ctrl.dirty.drawer || ctrl.dirty.menu {
+                continue;
+            }
 
             let sleep_tooltip = async {
                 if let Some((deadline, _, _)) = &tooltip_deadline {

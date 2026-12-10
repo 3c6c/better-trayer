@@ -22,7 +22,7 @@ tokio = { version = "1", features = ["rt", "net", "signal", "time", "sync", "mac
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-x11rb = { version = "0.14", features = ["randr", "res", "render", "shape", "xtest"] }
+x11rb = { version = "0.14", features = ["randr", "res", "render", "shape", "xinput", "xtest"] }
 zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
 
 [dev-dependencies]

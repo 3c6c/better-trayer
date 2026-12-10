@@ -10,8 +10,8 @@ use x11rb::protocol::Event;
 use x11rb::protocol::randr::{self, ConnectionExt as RandrExt};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask,
-    Gcontext, GrabMode, GrabStatus, ImageFormat, InputFocus, PropMode, StackMode, Window,
-    WindowClass,
+    Gcontext, GrabMode, GrabStatus, ImageFormat, InputFocus, ModMask, NotifyDetail, NotifyMode,
+    PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
@@ -155,6 +155,7 @@ impl X11Platform {
 
         let work_area = query_monitor_geometry(&conn, screen_num, &bar.monitor);
         let _ = randr::select_input(&conn, root, randr::NotifyMask::SCREEN_CHANGE);
+        select_raw_button_presses(&conn, root);
 
         let tray_atoms = TrayAtoms::intern(&conn, screen_num).ok();
         let client = TrayClient::dock(&conn, screen_num, root, argb)
@@ -274,6 +275,7 @@ impl X11Platform {
 
         // Subscribe to RandR screen change notifications if supported.
         let _ = randr::select_input(&conn, root, randr::NotifyMask::SCREEN_CHANGE);
+        select_raw_button_presses(&conn, root);
 
         // Strip dock window (`trayer-srg` / XMonad.Util.Hacks compatible EWMH hints).
         let strip_win = create_surface_window(
@@ -719,6 +721,17 @@ impl X11Platform {
         if !self.surfaced.mapped.drawer {
             self.conn.map_window(self.drawer_win)?;
             self.surfaced.mapped.drawer = true;
+            // The override-redirect drawer never gets focus: grab only Escape so it still closes.
+            if let Some(kc) = escape_keycode(self.key_mapping.as_ref()) {
+                let _ = self.conn.grab_key(
+                    true,
+                    self.root,
+                    ModMask::ANY,
+                    kc,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )?;
+            }
         }
         if matches!(layout.mode, DrawerMode::Customize | DrawerMode::AddCustom) {
             let _ = self.conn.set_input_focus(
@@ -761,6 +774,9 @@ impl X11Platform {
         if self.surfaced.mapped.drawer {
             let _ = self.conn.unmap_window(self.drawer_win);
             self.surfaced.mapped.drawer = false;
+            if let Some(kc) = escape_keycode(self.key_mapping.as_ref()) {
+                let _ = self.conn.ungrab_key(kc, self.root, ModMask::ANY);
+            }
         }
         self.hide_tooltip()?;
         self.conn.flush()?;
@@ -882,7 +898,9 @@ impl X11Platform {
             .conn
             .query_pointer(self.root)?
             .reply()
-            .map_or(global_pos, |p| (i32::from(p.root_x), i32::from(p.root_y) + 20));
+            .map_or(global_pos, |p| {
+                (i32::from(p.root_x), i32::from(p.root_y) + 20)
+            });
         let (w, h) = (pixmap.width().cast_signed(), pixmap.height().cast_signed());
         let wa = self.work_area;
         let x = px.min(wa.right() - w).max(wa.x);
@@ -955,6 +973,25 @@ impl X11Platform {
             .iter()
             .position(|(w, _, _)| *w == win)
             .map(SurfaceKind::Menu)
+    }
+
+    /// True when the pointer is over none of our windows nor the (possibly bar-embedded) toggle.
+    fn pointer_outside_our_surfaces(&self) -> bool {
+        let Some(p) = self
+            .conn
+            .query_pointer(self.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return false;
+        };
+        let ours = p.child != x11rb::NONE
+            && ([self.drawer_win, self.strip_win, self.tooltip_win].contains(&p.child)
+                || self.menu_windows.iter().any(|(w, _, _)| *w == p.child));
+        !ours
+            && !self
+                .toggle_rect_global
+                .contains(i32::from(p.root_x), i32::from(p.root_y))
     }
 
     /// Translate one X11 event into a platform-agnostic [`PlatformEvent`].
@@ -1137,7 +1174,19 @@ impl X11Platform {
                     out.push(PlatformEvent::Key(key));
                 }
             }
-            Event::FocusOut(fo) if fo.event == self.drawer_win => {
+            // Pointer-detail and grab-mode FocusOuts are virtual (focus follows pointer, a key grab
+            // activating), not the user leaving the drawer.
+            Event::FocusOut(fo)
+                if fo.event == self.drawer_win
+                    && fo.mode == NotifyMode::NORMAL
+                    && fo.detail != NotifyDetail::POINTER
+                    && fo.detail != NotifyDetail::INFERIOR =>
+            {
+                out.push(PlatformEvent::FocusLost);
+            }
+            Event::XinputRawButtonPress(_)
+                if self.surfaced.mapped.drawer && self.pointer_outside_our_surfaces() =>
+            {
                 out.push(PlatformEvent::FocusLost);
             }
             Event::RandrScreenChangeNotify(_) => {
@@ -1461,6 +1510,34 @@ fn query_monitor_geometry(conn: &RustConnection, screen_num: usize, monitor: &st
     first_active.unwrap_or(fallback)
 }
 
+/// Subscribe to XI2 raw button presses on root: unlike a pointer grab, the click still reaches
+/// whatever app was clicked, and we only use it to notice clicks outside the drawer.
+fn select_raw_button_presses(conn: &RustConnection, root: Window) {
+    use x11rb::protocol::xinput::{self, ConnectionExt as _};
+    if conn
+        .xinput_xi_query_version(2, 0)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_none()
+    {
+        tracing::warn!("XInput2 unavailable; outside clicks will not close the drawer");
+        return;
+    }
+    let mask = xinput::EventMask {
+        deviceid: xinput::Device::ALL_MASTER.into(),
+        mask: vec![xinput::XIEventMask::RAW_BUTTON_PRESS],
+    };
+    let _ = conn.xinput_xi_select_events(root, &[mask]);
+}
+
+fn escape_keycode(mapping: Option<&(u8, u8, Vec<u32>)>) -> Option<u8> {
+    let (min_kc, per_kc, keysyms) = mapping?;
+    let idx = keysyms
+        .chunks(usize::from(*per_kc).max(1))
+        .position(|syms| syms.contains(&0xff1b))?;
+    min_kc.checked_add(u8::try_from(idx).ok()?)
+}
+
 fn fetch_keyboard_mapping(conn: &RustConnection) -> Option<(u8, u8, Vec<u32>)> {
     let min_kc = conn.setup().min_keycode;
     let max_kc = conn.setup().max_keycode;
@@ -1511,5 +1588,19 @@ fn decode_x11_key(
         0x0020 => Some(KeyInput::Space),
         0x0021..=0x007e => char::from_u32(sym).map(KeyInput::Char),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_keycode;
+
+    #[test]
+    fn escape_keycode_finds_row_of_escape_keysym() {
+        // min keycode 8, 2 keysyms per keycode; Escape sits on keycode 9 (row 1).
+        let mapping = (8, 2, vec![0, 0, 0xff1b, 0, 0x61, 0x41]);
+        assert_eq!(escape_keycode(Some(&mapping)), Some(9));
+        assert_eq!(escape_keycode(Some(&(8, 2, vec![0x61, 0x41]))), None);
+        assert_eq!(escape_keycode(None), None);
     }
 }
