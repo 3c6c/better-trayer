@@ -622,7 +622,11 @@ impl DaemonController {
                     height: r.height,
                     pixels: r.pixels,
                 })
-        } else if let Some(snap) = self.icon_cache.get_snapshot(item.key.as_str(), size) {
+        } else if let Some(snap) = self
+            .icon_cache
+            // Snapshots are stored at ROW_ICON by every capture site, whatever size is drawn.
+            .get_snapshot(item.key.as_str(), LayoutMetrics::ROW_ICON as u32)
+        {
             IconSource::Rgba {
                 width: snap.width,
                 height: snap.height,
@@ -1464,16 +1468,16 @@ fn scan_embedded_externals(platform: &mut Platform, ctrl: &mut DaemonController)
                     it.protocol == crate::model::ItemProtocol::XEmbed
                         && matches!(it.run_state, crate::model::RunState::Active)
                 });
-                if already_live {
-                    continue;
-                }
-                // Cache the real icon pixels so the drawer renders the live appearance.
+                // Re-capture every scan: an icon docked moments ago may not have painted yet.
                 if let Some(icon) = platform.snapshot_external_icon(&client.key) {
                     ctrl.icon_cache.insert_snapshot(
                         client.key.as_str(),
                         crate::ui::contract::LayoutMetrics::ROW_ICON as u32,
                         icon,
                     );
+                }
+                if already_live {
+                    continue;
                 }
                 ctrl.on_xembed_docked(client);
             }
