@@ -58,7 +58,15 @@ visibility = "collapsed"
 
 ## Universal Bar Setup
 
-> **picom note:** all windows set proper `_NET_WM_WINDOW_TYPE` values (`DOCK` / `POPUP_MENU` / `TOOLTIP`) and an explicit `_NET_WM_WINDOW_OPACITY = 1.0`, so picom's `inactive-opacity` / fading rules never dim the strip or popups. The strip canvas is fully transparent outside its cells, so it will not paint over neighboring bar modules.
+> **picom note:** all windows set proper `_NET_WM_WINDOW_TYPE` values (`DOCK` / `POPUP_MENU` / `TOOLTIP`) and an explicit `_NET_WM_WINDOW_OPACITY = 1.0`, so picom's `inactive-opacity` never dims the strip or popups. picom still fades popups in/out on open/close (~400 ms with `fading = true`), which makes clicks feel laggy and the drawer look washed out; every window carries `WM_CLASS = "better-trayer", "BetterTrayer"`, so exclude it in `picom.conf` (note `class_g` is the *second* string):
+>
+> ```conf
+> fade-exclude = [ "class_g = 'BetterTrayer'" ];
+> shadow-exclude = [ "class_g = 'BetterTrayer'" ];
+> blur-background-exclude = [ "class_g = 'BetterTrayer'" ];
+> ```
+>
+> The strip canvas is fully transparent outside its cells, so it will not paint over neighboring bar modules.
 >
 > **Bar-friendly default (embedded icon mode):** if a tray owner already exists (Polybar/i3bar tray module, trayer, ...), `better-trayer` does **not** draw its own strip. It docks a single chevron icon into that tray — exactly like `desk-buddy` or `copyq` — and pops the drawer from it. Your bar keeps hosting `XEmbed` icons (`copyq`, `ktts`, `nm-applet`, ...) with zero overlap; `StatusNotifierItem` apps (e.g. `blueman-applet`) additionally appear inside the drawer via D-Bus. If the bar restarts, the icon re-docks automatically.
 >

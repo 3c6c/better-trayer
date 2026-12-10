@@ -877,11 +877,21 @@ impl X11Platform {
     /// # Errors
     /// Returns an error on X11 failure.
     pub fn present_tooltip(&mut self, pixmap: &Pixmap, global_pos: (i32, i32)) -> Result<()> {
+        // Sit under the pointer (the hovered cell), not the toggle, and stay on the monitor.
+        let (px, py) = self
+            .conn
+            .query_pointer(self.root)?
+            .reply()
+            .map_or(global_pos, |p| (i32::from(p.root_x), i32::from(p.root_y) + 20));
+        let (w, h) = (pixmap.width().cast_signed(), pixmap.height().cast_signed());
+        let wa = self.work_area;
+        let x = px.min(wa.right() - w).max(wa.x);
+        let y = py.min(wa.bottom() - h).max(wa.y);
         self.conn.configure_window(
             self.tooltip_win,
             &ConfigureWindowAux::new()
-                .x(global_pos.0)
-                .y(global_pos.1)
+                .x(x)
+                .y(y)
                 .width(pixmap.width())
                 .height(pixmap.height())
                 .stack_mode(StackMode::ABOVE),
@@ -1231,6 +1241,14 @@ fn configure_popup_window(
     atoms: WmAtoms,
     type_atom: Atom,
 ) -> Result<()> {
+    // WM_CLASS lets users exclude our popups from picom fade/shadow (`class_g = 'BetterTrayer'`).
+    conn.change_property8(
+        PropMode::REPLACE,
+        win,
+        atoms.class,
+        AtomEnum::STRING,
+        b"better-trayer\0BetterTrayer\0",
+    )?;
     conn.change_property32(
         PropMode::REPLACE,
         win,
