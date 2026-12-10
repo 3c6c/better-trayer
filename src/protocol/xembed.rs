@@ -1,5 +1,6 @@
 //! X11 `XEmbed` system tray host (`_NET_SYSTEM_TRAY_S<screen>`), `XRes` PID identity, and safe reparenting.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -98,6 +99,9 @@ pub struct XEmbedHost {
     argb_visual: Option<(Visualid, u8, u32)>,
     clients: HashMap<Window, DockedXEmbedClient>,
     key_to_window: HashMap<AppKey, Window>,
+    /// Last (parent, rect, mapped) applied per icon: re-applying an unchanged slot reparents
+    /// (unmap + map) the icon, which exposes its parent and re-triggers a repaint forever.
+    placed: RefCell<HashMap<Window, (Window, RectI32, bool)>>,
 }
 
 impl XEmbedHost {
@@ -190,6 +194,7 @@ impl XEmbedHost {
             argb_visual,
             clients: HashMap::new(),
             key_to_window: HashMap::new(),
+            placed: RefCell::default(),
         })
     }
 
@@ -373,6 +378,7 @@ impl XEmbedHost {
         let _ = conn.change_save_set(x11rb::protocol::xproto::SetMode::INSERT, window);
         let _ = conn.unmap_window(window);
         let _ = conn.reparent_window(window, self.parking_window, 0, 0);
+        self.placed.borrow_mut().remove(&window);
 
         let embed_msg = ClientMessageEvent::new(
             32,
@@ -410,6 +416,11 @@ impl XEmbedHost {
         if !self.clients.contains_key(&window) {
             return Ok(());
         }
+        let placement = (target_parent, rect, map);
+        if self.placed.borrow().get(&window) == Some(&placement) {
+            return Ok(());
+        }
+        self.placed.borrow_mut().insert(window, placement);
         let _ = conn.reparent_window(window, target_parent, rect.x as i16, rect.y as i16);
         let _ = conn.configure_window(
             window,
@@ -436,6 +447,7 @@ impl XEmbedHost {
         if !self.clients.contains_key(&window) {
             return Ok(());
         }
+        self.placed.borrow_mut().remove(&window);
         let _ = conn.unmap_window(window);
         let _ = conn.reparent_window(window, self.parking_window, 0, 0);
         Ok(())
@@ -453,6 +465,7 @@ impl XEmbedHost {
 
     /// Remove a client when it emits `DestroyNotify`.
     pub fn handle_destroy(&mut self, window: Window) -> Option<DockedXEmbedClient> {
+        self.placed.borrow_mut().remove(&window);
         let removed = self.clients.remove(&window)?;
         if self.key_to_window.get(&removed.key) == Some(&window) {
             self.key_to_window.remove(&removed.key);
@@ -473,6 +486,7 @@ impl XEmbedHost {
         }
         self.clients.clear();
         self.key_to_window.clear();
+        self.placed.borrow_mut().clear();
         let _ =
             conn.set_selection_owner(x11rb::NONE, self.atoms.tray_selection, x11rb::CURRENT_TIME);
         let _ = conn.destroy_window(self.parking_window);
