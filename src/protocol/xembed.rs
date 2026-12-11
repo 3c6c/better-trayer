@@ -242,7 +242,7 @@ impl XEmbedHost {
         &mut self,
         conn: &C,
     ) -> Result<Vec<DockedXEmbedClient>> {
-        const MAX_SCAN_WINDOWS: usize = 512;
+        const MAX_SCAN_WINDOWS: usize = 8192;
         const MAX_SCAN_DEPTH: usize = 5;
 
         let mut adopted = Vec::new();
