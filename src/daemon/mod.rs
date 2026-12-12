@@ -739,6 +739,17 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
         )?,
     };
 
+    // Give the bar's tray module time to come up so session startup order never forces host mode.
+    let wait_for_tray_owner = || -> Result<bool> {
+        for _ in 0..40 {
+            if X11Platform::tray_owned()? {
+                return Ok(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        Ok(false)
+    };
+
     let selection_mode = if opts.replace_tray {
         TraySelectionMode::Replace
     } else {
@@ -749,7 +760,7 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<()> {
         ActiveBackend::X11 => {
             // Bar-friendly default: when a tray already owns the selection (Polybar/i3bar tray
             // module, trayer, ...), dock a single icon into it instead of drawing our own strip.
-            if !opts.replace_tray && X11Platform::tray_owned()? {
+            if !opts.replace_tray && wait_for_tray_owner()? {
                 tracing::info!("existing tray detected; docking better-trayer icon into it");
                 Platform::X11(Box::new(X11Platform::connect_embedded(&ctrl.config.bar)?))
             } else {

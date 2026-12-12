@@ -9,9 +9,9 @@ use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::{self, ConnectionExt as RandrExt};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask,
-    Gcontext, GrabMode, GrabStatus, ImageFormat, InputFocus, ModMask, NotifyDetail, NotifyMode,
-    PropMode, StackMode, Window, WindowClass,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, CreateGCAux,
+    CreateWindowAux, EventMask, Gcontext, GrabMode, GrabStatus, ImageFormat, InputFocus, ModMask,
+    NotifyDetail, NotifyMode, PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
@@ -105,6 +105,8 @@ pub struct X11Platform {
     embedded_gc: Option<Gcontext>,
     strip_win: Window,
     strip_gc: Gcontext,
+    /// The bar window the strip is stacked directly above (host mode), if one was found.
+    bar_win: Option<Window>,
     strip_rect_global: RectI32,
     toggle_rect_global: RectI32,
     drawer_win: Window,
@@ -122,6 +124,61 @@ pub struct X11Platform {
 }
 
 impl X11Platform {
+    /// Stack the strip right above the bar, not the whole stack, so fullscreen windows still
+    /// cover it; with no bar found it goes on top like any standalone tray.
+    fn restack_strip(&mut self) -> Result<()> {
+        self.bar_win = self.bar_window_under(self.strip_rect_global);
+        let mut aux = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+        if let Some(bar_win) = self.bar_win {
+            aux = aux.sibling(bar_win);
+        }
+        self.conn.configure_window(self.strip_win, &aux)?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    /// The other dock window (the bar) overlapping `rect`, if any.
+    fn bar_window_under(&self, rect: RectI32) -> Option<Window> {
+        // A reparenting WM framed us: a root-level sibling would be a BadMatch; let the WM stack us.
+        let parent = self
+            .conn
+            .query_tree(self.strip_win)
+            .ok()?
+            .reply()
+            .ok()?
+            .parent;
+        if parent != self.root {
+            return None;
+        }
+        let tree = self.conn.query_tree(self.root).ok()?.reply().ok()?;
+        tree.children.into_iter().rev().find(|&win| {
+            win != self.strip_win
+                && self
+                    .conn
+                    .get_property(false, win, self.atoms.window_type, AtomEnum::ATOM, 0, 8)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|r| {
+                        r.value32()
+                            .map(|mut v| v.any(|a| a == self.atoms.window_type_dock))
+                    })
+                    .unwrap_or(false)
+                && self
+                    .conn
+                    .get_geometry(win)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .is_some_and(|g| {
+                        rect.intersects(RectI32::new(
+                            i32::from(g.x),
+                            i32::from(g.y),
+                            i32::from(g.width),
+                            i32::from(g.height),
+                        ))
+                    })
+        })
+    }
+
     /// Check (on a short-lived connection) whether another client currently owns the system tray.
     ///
     /// # Errors
@@ -201,6 +258,7 @@ impl X11Platform {
             embedded_gc: Some(embedded_gc),
             strip_win: x11rb::NONE,
             strip_gc: 0,
+            bar_win: None,
             strip_rect_global: RectI32::default(),
             toggle_rect_global: RectI32::new(work_area.right() - 24, work_area.y, 24, 24),
             drawer_win,
@@ -276,6 +334,11 @@ impl X11Platform {
         // Subscribe to RandR screen change notifications if supported.
         let _ = randr::select_input(&conn, root, randr::NotifyMask::SCREEN_CHANGE);
         select_raw_button_presses(&conn, root);
+        // Top-level map/stack changes, so the strip can follow the bar's stacking.
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+        )?;
 
         // Strip dock window (`trayer-srg` / XMonad.Util.Hacks compatible EWMH hints).
         let strip_win = create_surface_window(
@@ -348,6 +411,7 @@ impl X11Platform {
             embedded_gc: None,
             strip_win,
             strip_gc,
+            bar_win: None,
             surfaced: SurfacedState::default(),
             strip_rect_global: RectI32::new(
                 work_area.right() - 28,
@@ -640,9 +704,9 @@ impl X11Platform {
                 .x(x)
                 .y(y)
                 .width(layout.window_size.0)
-                .height(layout.window_size.1)
-                .stack_mode(StackMode::ABOVE),
+                .height(layout.window_size.1),
         )?;
+        self.restack_strip()?;
         // Update WM_NORMAL_HINTS min_width / min_height (exact trayer-srg contract for xmobar).
         update_wm_normal_hints(&self.conn, self.strip_win, self.atoms, layout.window_size)?;
         update_strut(
@@ -1053,7 +1117,9 @@ impl X11Platform {
                     && let Some(tc) = self.embedded.as_mut()
                     && let Err(err) = tc.redock(&self.conn)
                 {
+                    // Bar still restarting: exit so the supervisor restarts us and the startup wait re-docks.
                     tracing::warn!(error = %err, "failed to re-dock into new tray owner");
+                    out.push(PlatformEvent::SelectionLost);
                 }
             }
             Event::Error(err) => {
@@ -1188,6 +1254,26 @@ impl X11Platform {
                 if self.surfaced.mapped.drawer && self.pointer_outside_our_surfaces() =>
             {
                 out.push(PlatformEvent::FocusLost);
+            }
+            // Bars restart (new window on top) or restack themselves (polybar `wm-restack`,
+            // xmobar, tint2 ...): follow them so the strip stays visible yet under fullscreen.
+            Event::MapNotify(m)
+                if m.event == self.root
+                    && m.window != self.strip_win
+                    && self.surfaced.mapped.strip =>
+            {
+                if let Err(err) = self.restack_strip() {
+                    tracing::debug!(error = %err, "failed to restack strip over bar");
+                }
+            }
+            Event::ConfigureNotify(c)
+                if c.event == self.root
+                    && Some(c.window) == self.bar_win
+                    && self.surfaced.mapped.strip =>
+            {
+                if let Err(err) = self.restack_strip() {
+                    tracing::debug!(error = %err, "failed to restack strip over bar");
+                }
             }
             Event::RandrScreenChangeNotify(_) => {
                 self.work_area =
